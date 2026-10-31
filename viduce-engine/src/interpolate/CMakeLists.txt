@@ -9,3 +9,18 @@ target_link_libraries(shm_buffer
     absl::str_format
     rt
 )
+
+add_library(shm_frame_packer STATIC shm_frame_packer.cc)
+target_include_directories(shm_frame_packer PUBLIC ../../include)
+target_link_libraries(shm_frame_packer
+    PUBLIC
+    absl::status
+    absl::statusor
+    avutil
+    frame
+    shm_buffer
+    swscale
+    PRIVATE
+    absl::str_format
+    util
+)
