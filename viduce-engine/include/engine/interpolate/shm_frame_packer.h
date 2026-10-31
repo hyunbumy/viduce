@@ -24,6 +24,10 @@ namespace viduce::engine::interpolate {
 // Not thread-safe.
 class ShmFramePacker {
  public:
+  // Returns true if `output_pix_fmt` is a valid format supported as an
+  // `UnpackFrame()` destination.
+  static bool IsSupportedOutputFormat(AVPixelFormat output_pix_fmt);
+
   // Creates a packer for video frames with the given `width` and `height` in
   // pixels. Both dimensions must be positive and the RGB24 row stride
   // (`width * 3`) and frame size (`width * height * 3`) must not overflow.
@@ -36,6 +40,9 @@ class ShmFramePacker {
   ShmFramePacker& operator=(const ShmFramePacker&) = delete;
   ShmFramePacker(ShmFramePacker&&) = delete;
   ShmFramePacker& operator=(ShmFramePacker&&) = delete;
+
+  // Tightly-packed RGB24 byte size of a single frame (`width * height * 3`).
+  size_t bytes_per_frame() const { return bytes_per_frame_; }
 
   // Converts `frame` to tightly-packed RGB24 and writes it into `buffer` at
   // slot `frame_index` (byte offset `frame_index * width * height * 3`).
