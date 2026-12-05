@@ -11,32 +11,9 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "boost/asio.hpp"
+#include "wire/ingest/frame_header.h"
 
 namespace viduce::engine {
-
-// TODO: Make FrameHeader the canonical ingest -> engine wire format once ingest
-// writes to the socket:
-// - Rewrite it as a C-compatible header (<stdint.h> types, naturally aligned
-//   instead of #pragma pack) with header_size/version/type fields so it can
-//   evolve by appending fields.
-// - Move it to the shared protocol/wire/ directory (e.g.
-//   protocol/wire/ingest/), next to protocol/proto/.
-// - Include it directly in the engine and generate the Rust definition with
-//   bindgen in viduce-ingest's build.rs.
-// - Document the layout in a spec and test both sides against shared
-//   golden-byte fixtures.
-#pragma pack(push, 1)
-// Header for each frame payload in UDS
-struct FrameHeader {
-  // Length of the payload
-  uint32_t payload_len;
-  // Flags for the frame.
-  // bit0 = isKeyframe;
-  uint32_t flags;
-  // Timestamp of the frame in the session's timebase
-  int64_t timestamp;
-};
-#pragma pack(pop)
 
 // EngineSession is responsible for the lifecycle of UDS for ingest and
 // triggering the engine to start processing.
@@ -50,7 +27,7 @@ struct FrameHeader {
 class EngineSession {
  public:
   // Invoked on the IO thread for each complete frame received.
-  using FrameCallback = std::function<void(const FrameHeader& header,
+  using FrameCallback = std::function<void(const viduce_frame_header& header,
                                            const std::vector<uint8_t>& payload)>;
 
   // Binds the socket at `socket_path`, then accepts and reads from a client on
@@ -90,7 +67,7 @@ class EngineSession {
   std::thread io_thread_;
 
   // Pre-allocated FrameHeader instance reused for reading from the socket
-  FrameHeader header_;
+  viduce_frame_header header_;
   // Pre-allocated payload buffer for the read frame
   std::vector<uint8_t> payload_;
 };

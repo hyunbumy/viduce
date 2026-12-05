@@ -12,6 +12,7 @@
 #include "boost/asio.hpp"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "wire/ingest/frame_header.h"
 
 namespace {
 
@@ -19,10 +20,9 @@ using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::IsEmpty;
 using ::viduce::engine::EngineSession;
-using ::viduce::engine::FrameHeader;
 
 struct ReceivedFrame {
-  FrameHeader header;
+  viduce_frame_header header;
   std::vector<uint8_t> payload;
 };
 
@@ -35,8 +35,10 @@ std::string TestSocketPath() {
 
 // Appends a frame (header followed by payload) to `bytes`.
 void AppendFrame(std::vector<uint8_t>& bytes, uint32_t flags,
-                 int64_t timestamp, const std::vector<uint8_t>& payload) {
-  FrameHeader header{static_cast<uint32_t>(payload.size()), flags, timestamp};
+                 uint64_t timestamp, const std::vector<uint8_t>& payload) {
+  viduce_frame_header header{VIDUCE_FRAME_MAGIC,
+                             static_cast<uint32_t>(payload.size()), flags, 0,
+                             timestamp};
   const auto* header_bytes = reinterpret_cast<const uint8_t*>(&header);
   bytes.insert(bytes.end(), header_bytes, header_bytes + sizeof(header));
   bytes.insert(bytes.end(), payload.begin(), payload.end());
@@ -63,7 +65,7 @@ std::vector<ReceivedFrame> ExerciseSession(const std::vector<uint8_t>& bytes) {
   {
     absl::StatusOr<std::unique_ptr<EngineSession>> session =
         EngineSession::Create(socket_path,
-                              [&frames](const FrameHeader& header,
+                              [&frames](const viduce_frame_header& header,
                                         const std::vector<uint8_t>& payload) {
                                 frames.push_back({header, payload});
                               });
@@ -81,8 +83,8 @@ std::vector<ReceivedFrame> ExerciseSession(const std::vector<uint8_t>& bytes) {
   return frames;
 }
 
-TEST(FrameHeaderTest, IsPackedTo16Bytes) {
-  EXPECT_EQ(sizeof(FrameHeader), 16);
+TEST(viduce_frame_headerTest, IsPackedTo24Bytes) {
+  EXPECT_EQ(sizeof(viduce_frame_header), 24);
 }
 
 TEST(EngineSessionTest, DeliversFrameHeaderAndPayload) {
@@ -139,7 +141,7 @@ TEST(EngineSessionTest, DropsFrameWithTruncatedPayload) {
 }
 
 TEST(EngineSessionTest, DropsTruncatedHeader) {
-  std::vector<uint8_t> bytes(sizeof(FrameHeader) - 1, 0);
+  std::vector<uint8_t> bytes(sizeof(viduce_frame_header) - 1, 0);
 
   std::vector<ReceivedFrame> frames = ExerciseSession(bytes);
 

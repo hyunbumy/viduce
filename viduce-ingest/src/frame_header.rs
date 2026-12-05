@@ -4,18 +4,51 @@
 
 include!(concat!(env!("OUT_DIR"), "/frame_header.rs"));
 
+pub struct HeaderFlags {
+    pub is_keyframe: bool,
+}
+
+pub struct FrameHeader {
+    payload_len: u32,
+    flags: HeaderFlags,
+    timestamp: u64
+}
+
+impl FrameHeader {
+    pub fn new(payload_len: u32, flags: HeaderFlags, timestamp: u64) -> Self {
+        Self {
+            payload_len,
+            flags,
+            timestamp,
+        }
+    }
+
+    pub fn to_wire(&self) -> viduce_frame_header {
+        let mut header = viduce_frame_header {
+            magic: VIDUCE_FRAME_MAGIC,
+            payload_len: self.payload_len,
+            flags: 0,
+            reserved: 0,
+            timestamp: self.timestamp,
+        };
+        if self.flags.is_keyframe {
+            header.flags |= VIDUCE_FRAME_FLAG_KEYFRAME
+        }
+
+        header
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use zerocopy::IntoBytes;
 
     #[test]
-    fn encodes_little_endian_bytes() {
-        let header = viduce_frame_header {
-            magic: VIDUCE_FRAME_MAGIC,
+    fn to_wire_encodes_little_endian_bytes() {
+        let header = FrameHeader {
             payload_len: 0x0102_0304,
-            flags: VIDUCE_FRAME_FLAG_KEYFRAME,
-            reserved: 0,
+            flags: HeaderFlags { is_keyframe: true },
             timestamp: 0x0102_0304_0506_0708,
         };
 
@@ -27,6 +60,6 @@ mod tests {
             0x00, 0x00, 0x00, 0x00,                          // reserved
             0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,  // timestamp
         ];
-        assert_eq!(header.as_bytes(), &expected);
+        assert_eq!(header.to_wire().as_bytes(), &expected);
     }
 }
