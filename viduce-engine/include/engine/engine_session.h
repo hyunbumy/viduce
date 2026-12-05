@@ -45,6 +45,8 @@ struct FrameHeader {
 // starts accepting, and destruction stops it. Socket I/O runs asynchronously on
 // a dedicated IO thread, so destruction returns promptly whether or not a
 // client has connected, and whether or not the client is still sending.
+//
+// TODO: Break up EngineSession into Ingest, Data Queue, and Processing
 class EngineSession {
  public:
   // Invoked on the IO thread for each complete frame received.

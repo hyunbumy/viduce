@@ -17,5 +17,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(false)
         .compile_protos(&[engine_service_proto], &[proto_root])?;
 
+    // Rust definition of the ingest -> engine frame header, generated from the
+    // repo-root wire/ tree shared with the C++ engine. Requires libclang.
+    let frame_header = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../wire/ingest/frame_header.h");
+    println!("cargo:rerun-if-changed={}", frame_header.display());
+    bindgen::Builder::default()
+        .header(frame_header.to_str().ok_or("non-UTF-8 header path")?)
+        .allowlist_type("viduce_frame_header")
+        .allowlist_var("VIDUCE_FRAME_.*")
+        .parse_callbacks(Box::new(ZerocopyDerives))
+        .generate()?
+        .write_to_file(PathBuf::from(std::env::var("OUT_DIR")?).join("frame_header.rs"))?;
+
     Ok(())
+}
+
+/// Derives zerocopy traits on the generated header so it can be written to
+/// the socket as bytes without `unsafe`.
+#[derive(Debug)]
+struct ZerocopyDerives;
+
+impl bindgen::callbacks::ParseCallbacks for ZerocopyDerives {
+    fn add_derives(&self, info: &bindgen::callbacks::DeriveInfo<'_>) -> Vec<String> {
+        if info.name == "viduce_frame_header" {
+            vec![
+                "zerocopy::FromBytes".into(),
+                "zerocopy::IntoBytes".into(),
+                "zerocopy::Immutable".into(),
+                "zerocopy::KnownLayout".into(),
+            ]
+        } else {
+            vec![]
+        }
+    }
 }

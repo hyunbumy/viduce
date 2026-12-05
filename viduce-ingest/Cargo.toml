@@ -17,6 +17,8 @@ tonic = "0.14.9"
 tonic-prost = "0.14.9"
 tracing = "0.1.44"
 url = "2.5.8"
+zerocopy = { version = "0.8.66", features = ["derive"] }
 
 [build-dependencies]
+bindgen = "0.72"
 tonic-prost-build = "0.14.9"

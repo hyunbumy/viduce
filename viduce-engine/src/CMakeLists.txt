@@ -39,9 +39,14 @@ target_include_directories(engine_service_impl PUBLIC ../include)
 target_link_libraries(engine_service_impl PUBLIC engine_service_proto engine_session)
 target_link_libraries(engine_service_impl PRIVATE absl::status absl::statusor)
 
+# Ingest -> engine wire format headers, shared with viduce-ingest from the
+# repo-root wire/ tree. Include as "ingest/frame_header.h".
+add_library(wire_ingest INTERFACE)
+target_include_directories(wire_ingest INTERFACE "${CMAKE_SOURCE_DIR}/../wire")
+
 add_library(engine_session STATIC engine_session.cpp)
 target_include_directories(engine_session PUBLIC ../include)
-target_link_libraries(engine_session PUBLIC absl::status absl::statusor Boost::asio)
+target_link_libraries(engine_session PUBLIC absl::status absl::statusor Boost::asio wire_ingest)
 target_link_libraries(engine_session PRIVATE absl::str_format spdlog::spdlog)
 
 add_executable(engine_server engine_server.cc)
