@@ -2,37 +2,10 @@
 
 add_subdirectory(upscale)
 
-# C++ protobuf/gRPC code for EngineService, generated into the build tree from
-# the repo-root protocol/proto/ tree. Protobuf/gRPC discovery and
-# GRPC_CPP_PLUGIN come from deps/grpc.cmake. protoc is invoked directly because
-# CMake 3.25's protobuf_generate assumes protos live under the current source
-# directory.
-set(ENGINE_SERVICE_PROTO_ROOT "${CMAKE_SOURCE_DIR}/../protocol/proto")
-set(ENGINE_SERVICE_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/proto_gen")
-set(ENGINE_SERVICE_PROTO "${ENGINE_SERVICE_PROTO_ROOT}/engine/v1/engine_service.proto")
-set(ENGINE_SERVICE_GEN "${ENGINE_SERVICE_GEN_DIR}/engine/v1/engine_service")
-file(MAKE_DIRECTORY "${ENGINE_SERVICE_GEN_DIR}")
-add_custom_command(
-    OUTPUT
-        "${ENGINE_SERVICE_GEN}.pb.h"
-        "${ENGINE_SERVICE_GEN}.pb.cc"
-        "${ENGINE_SERVICE_GEN}.grpc.pb.h"
-        "${ENGINE_SERVICE_GEN}.grpc.pb.cc"
-    COMMAND "${Protobuf_PROTOC_EXECUTABLE}"
-        -I "${ENGINE_SERVICE_PROTO_ROOT}"
-        --cpp_out "${ENGINE_SERVICE_GEN_DIR}"
-        --grpc_out "${ENGINE_SERVICE_GEN_DIR}"
-        "--plugin=protoc-gen-grpc=${GRPC_CPP_PLUGIN}"
-        "${ENGINE_SERVICE_PROTO}"
-    DEPENDS "${ENGINE_SERVICE_PROTO}"
-    VERBATIM
-)
-add_library(engine_service_proto STATIC
-    "${ENGINE_SERVICE_GEN}.pb.cc"
-    "${ENGINE_SERVICE_GEN}.grpc.pb.cc"
-)
-target_include_directories(engine_service_proto PUBLIC "${ENGINE_SERVICE_GEN_DIR}")
-target_link_libraries(engine_service_proto PUBLIC protobuf::libprotobuf gRPC::grpc++)
+include(${PROJECT_SOURCE_DIR}/cmake/proto.cmake)
+
+viduce_proto_library(engine_service_proto engine/v1/engine_service.proto)
+viduce_proto_library(ldfvfi_service_proto ldfvfi/v1/service.proto)
 
 add_library(engine_service_impl STATIC engine_service_impl.cc)
 target_include_directories(engine_service_impl PUBLIC ../include)
@@ -101,46 +74,6 @@ target_link_libraries(frame_writer
 )
 target_link_libraries(frame_writer PRIVATE frame util)
 
-# Protobuf & gRPC code generation for LDF-VFI service
-set(PROTO_FILE "${CMAKE_SOURCE_DIR}/../protocol/proto/ldfvfi/v1/service.proto")
-set(PROTO_DIR "${CMAKE_SOURCE_DIR}/../protocol/proto")
-set(PROTO_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/proto")
-file(MAKE_DIRECTORY ${PROTO_GEN_DIR}/ldfvfi/v1)
-
-set(PROTO_SRCS "${PROTO_GEN_DIR}/ldfvfi/v1/service.pb.cc")
-set(PROTO_HDRS "${PROTO_GEN_DIR}/ldfvfi/v1/service.pb.h")
-set(GRPC_SRCS "${PROTO_GEN_DIR}/ldfvfi/v1/service.grpc.pb.cc")
-set(GRPC_HDRS "${PROTO_GEN_DIR}/ldfvfi/v1/service.grpc.pb.h")
-
-add_custom_command(
-    OUTPUT ${PROTO_SRCS} ${PROTO_HDRS} ${GRPC_SRCS} ${GRPC_HDRS}
-    COMMAND ${Protobuf_PROTOC_EXECUTABLE}
-        --proto_path=${PROTO_DIR}
-        --cpp_out=${PROTO_GEN_DIR}
-        --grpc_out=${PROTO_GEN_DIR}
-        --plugin=protoc-gen-grpc=${GRPC_CPP_PLUGIN}
-        ${PROTO_FILE}
-    DEPENDS ${PROTO_FILE}
-    COMMENT "Generating C++ Protobuf and gRPC stubs from service.proto"
-    VERBATIM
-)
-
-add_library(proto_grpc STATIC
-    ${PROTO_SRCS}
-    ${PROTO_HDRS}
-    ${GRPC_SRCS}
-    ${GRPC_HDRS}
-)
-target_include_directories(proto_grpc SYSTEM PUBLIC
-    $<BUILD_INTERFACE:${PROTO_GEN_DIR}>
-    $<BUILD_INTERFACE:${PROTO_GEN_DIR}/ldfvfi/v1>
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
-)
-target_link_libraries(proto_grpc PUBLIC
-    protobuf::libprotobuf
-    gRPC::grpc++
-)
-
 add_subdirectory(interpolate)
 
 add_library(engine_api SHARED engine_api.cc)
@@ -157,8 +90,8 @@ target_link_libraries(engine_api
     PRIVATE
     frame_reader
     frame_writer
+    ldfvfi_service_proto
     model_impl
-    proto_grpc
     upscaler
 )
 
