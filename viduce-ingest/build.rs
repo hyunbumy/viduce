@@ -9,18 +9,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // without needing LD_LIBRARY_PATH.
     println!("cargo:rustc-link-arg=-Wl,-rpath,{lib_dir}");
 
-    // EngineService client stubs, generated from the repo-root proto/ tree
-    // shared with the C++ engine. Requires `protoc` on PATH.
-    let proto_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../proto");
+    // EngineService client stubs, generated from the repo-root protocol/proto/
+    // tree shared with the C++ engine. Requires `protoc` on PATH.
+    let proto_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../protocol/proto");
     let engine_service_proto = proto_root.join("engine/v1/engine_service.proto");
     tonic_prost_build::configure()
         .build_server(false)
         .compile_protos(&[engine_service_proto], &[proto_root])?;
 
     // Rust definition of the ingest -> engine frame header, generated from the
-    // repo-root wire/ tree shared with the C++ engine. Requires libclang.
-    let frame_header = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../wire/ingest/frame_header.h");
+    // repo-root protocol/wire/ tree shared with the C++ engine. Requires
+    // libclang.
+    let frame_header =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../protocol/wire/ingest/frame_header.h");
     println!("cargo:rerun-if-changed={}", frame_header.display());
     bindgen::Builder::default()
         .header(frame_header.to_str().ok_or("non-UTF-8 header path")?)

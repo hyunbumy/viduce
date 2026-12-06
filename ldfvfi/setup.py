@@ -11,7 +11,7 @@ except ImportError:
 
 def generate_proto_stubs() -> None:
     pkg_dir = os.path.dirname(os.path.abspath(__file__))
-    proto_dir = os.path.abspath(os.path.join(pkg_dir, "..", "proto", "ldfvfi", "v1"))
+    proto_dir = os.path.abspath(os.path.join(pkg_dir, "..", "protocol", "proto", "ldfvfi", "v1"))
     proto_file = os.path.join(proto_dir, "service.proto")
     out_dir = os.path.join(pkg_dir, "src", "ldfvfi", "proto")
     os.makedirs(out_dir, exist_ok=True)
