@@ -54,6 +54,21 @@ target_link_libraries(engine_session_test
 target_link_libraries(engine_session_test PRIVATE engine_session)
 gtest_discover_tests(engine_session_test PROPERTIES TIMEOUT 10)
 
+add_executable(enhancement_pipeline_test enhancement_pipeline_test.cc)
+target_link_libraries(enhancement_pipeline_test
+    PRIVATE
+    absl::status
+    absl::status_matchers
+    absl::statusor
+    avutil
+    enhancement_pipeline
+    frame
+    frame_reader
+    gmock
+    gtest_main
+)
+gtest_discover_tests(enhancement_pipeline_test)
+
 add_subdirectory(interpolate)
 add_subdirectory(upscale)
 

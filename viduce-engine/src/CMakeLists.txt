@@ -81,6 +81,22 @@ target_link_libraries(frame_writer PRIVATE frame util)
 
 add_subdirectory(interpolate)
 
+add_library(enhancement_pipeline STATIC enhancement_pipeline.cc)
+target_include_directories(enhancement_pipeline PUBLIC ../include)
+target_link_libraries(enhancement_pipeline
+    PUBLIC
+    absl::status
+    absl::statusor
+    avutil
+    frame
+    PRIVATE
+    absl::str_format
+    chunk_buffer
+    frame_reader
+    frame_writer
+    upscaler
+)
+
 add_library(engine_api SHARED engine_api.cc)
 target_include_directories(engine_api PUBLIC ../include)
 target_link_libraries(engine_api
