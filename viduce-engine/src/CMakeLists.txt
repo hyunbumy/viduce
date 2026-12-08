@@ -164,17 +164,11 @@ target_link_libraries(engine_api
     PRIVATE
     absl::status
     absl::statusor
-    avcodec
-    avutil
-    spdlog::spdlog
-)
-target_link_libraries(engine_api
-    PRIVATE
-    frame_reader
-    frame_writer
+    enhancement_pipeline
+    gRPC::grpc++
+    ldf_vfi_client
     model_impl
-    proto_grpc
-    upscaler
+    spdlog::spdlog
 )
 
 set_target_properties(engine_api PROPERTIES
