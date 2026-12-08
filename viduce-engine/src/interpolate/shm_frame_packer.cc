@@ -104,8 +104,7 @@ absl::Status ValidatePackInputs(size_t frame_index, Frame* frame,
 absl::Status ValidateUnpackInputs(size_t frame_index, const ShmBuffer& buffer,
                                   AVPixelFormat output_pix_fmt,
                                   size_t bytes_per_frame) {
-  if (av_pix_fmt_desc_get(output_pix_fmt) == nullptr ||
-      !sws_isSupportedOutput(output_pix_fmt)) {
+  if (!ShmFramePacker::IsSupportedOutputFormat(output_pix_fmt)) {
     return absl::InvalidArgumentError(absl::StrFormat(
         "Unsupported output pixel format: %d",
         static_cast<int>(output_pix_fmt)));
@@ -114,6 +113,11 @@ absl::Status ValidateUnpackInputs(size_t frame_index, const ShmBuffer& buffer,
 }
 
 }  // namespace
+
+bool ShmFramePacker::IsSupportedOutputFormat(AVPixelFormat output_pix_fmt) {
+  return av_pix_fmt_desc_get(output_pix_fmt) != nullptr &&
+         sws_isSupportedOutput(output_pix_fmt) != 0;
+}
 
 absl::StatusOr<std::unique_ptr<ShmFramePacker>> ShmFramePacker::Create(
     int width, int height) {

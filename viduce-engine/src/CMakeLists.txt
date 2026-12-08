@@ -1,6 +1,5 @@
 # TODO: Figure out how to encapsulate compilation units
 
-add_subdirectory(interpolate)
 add_subdirectory(upscale)
 
 # C++ protobuf/gRPC code for EngineService, generated into the build tree from
@@ -140,6 +139,8 @@ target_link_libraries(proto_grpc PUBLIC
     protobuf::libprotobuf
     gRPC::grpc++
 )
+
+add_subdirectory(interpolate)
 
 add_library(engine_api SHARED engine_api.cc)
 target_include_directories(engine_api PUBLIC ../include)
