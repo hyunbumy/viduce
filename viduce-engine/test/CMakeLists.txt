@@ -31,6 +31,10 @@ target_link_libraries(frame_writer_test
 target_link_libraries(frame_writer_test PRIVATE frame frame_writer)
 gtest_discover_tests(frame_writer_test)
 
+add_executable(frame_header_test frame_header_test.cc)
+target_link_libraries(frame_header_test PRIVATE gtest_main wire_ingest)
+gtest_discover_tests(frame_header_test)
+
 add_executable(engine_service_impl_test engine_service_impl_test.cc)
 target_link_libraries(engine_service_impl_test PRIVATE gmock gtest_main)
 target_link_libraries(engine_service_impl_test PRIVATE engine_service_impl)

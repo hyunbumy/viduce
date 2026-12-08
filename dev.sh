@@ -20,14 +20,21 @@ fi
 if [ "${1:-}" = "agent" ]; then
     shift
     if [ $# -eq 0 ]; then set -- bash; fi
+    # The archive records each file's owner as host UIDs. Files created inside
+    # a rootless container (e.g. node_modules from npm) are owned by host
+    # subuids such as 100500, which don't exist in the new container's user
+    # namespace, so extracting as root fails to chown them. --no-same-owner
+    # skips restoring owners; the copy is owned by container root instead.
+    # node_modules is excluded; the image's copy from its build is used instead.
     tar --exclude='./viduce-engine/build' \
         --exclude='./target' \
         --exclude='*/.venv' \
+        --exclude='*/node_modules' \
         --exclude='./.git' \
         -cf - . | "$engine" run --rm -i \
         -w /usr/src/viduce \
         viduce-dev \
-        bash -c 'tar -xf - && exec "$@"' _ "$@"
+        bash -c 'tar --no-same-owner -xf - && exec "$@"' _ "$@"
     exit $?
 fi
 
