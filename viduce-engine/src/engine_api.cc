@@ -1,156 +1,158 @@
 #include "engine/engine_api.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
-#include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "engine/frame.h"
-#include "engine/frame_reader.h"
-#include "engine/frame_writer.h"
-#include "engine/media_info.h"
+#include "engine/enhancement_pipeline.h"
+#include "engine/interpolate/interpolator.h"
+#include "engine/interpolate/ldf_vfi_client.h"
 #include "engine/upscale/model.h"
 #include "engine/upscale/model_impl.h"
-#include "engine/upscale/upscaler.h"
+#include "grpcpp/grpcpp.h"
 #include "spdlog/spdlog.h"
 
-extern "C" {
-#include <libavcodec/avcodec.h>
-#include <libavcodec/codec_id.h>
-#include <libavutil/avutil.h>
-#include <libavutil/pixdesc.h>
-#include <libswscale/swscale.h>
-
-}  // extern "C"
-
 namespace viduce::engine {
-
 namespace {
 
+using ::viduce::engine::interpolate::InterpolationConfig;
+using ::viduce::engine::interpolate::Interpolator;
+using ::viduce::engine::interpolate::LdfVfiClient;
 using ::viduce::engine::upscale::ModelImpl;
-using ::viduce::engine::upscale::Upscaler;
 
-// TODO: Migrate these functionalities into a separate class for better
-// testability
-// TODO: Always just copy the audio as-is without re-encoding
-absl::Status EnhanceVideoInternal(std::string_view input_path,
-                                  std::string_view output_dir) {
+absl::StatusOr<ModelImpl> LoadUpscalerModelFromEnv() {
   const char* model_path = std::getenv("VIDUCE_UPSCALER_PATH");
-  if (model_path == nullptr) {
+  if (model_path == nullptr || *model_path == '\0') {
     return absl::FailedPreconditionError(
         "VIDUCE_UPSCALER_PATH environment variable is not set");
   }
-  absl::StatusOr<ModelImpl> model = ModelImpl::Create(model_path);
+  return ModelImpl::Create(model_path);
+}
+
+absl::Status EnhanceVideoInternal(const char* input_path,
+                                  const char* output_dir) {
+  if (input_path == nullptr || output_dir == nullptr) {
+    return absl::InvalidArgumentError(
+        "input_path and output_dir must not be null");
+  }
+  absl::StatusOr<ModelImpl> model = LoadUpscalerModelFromEnv();
   if (!model.ok()) {
     return model.status();
   }
-  const int upscale_factor = model->getInfo().scale;
-  Upscaler upscaler(&(*model));
 
-  // TODO: Add a separate stage for reading the input file for info gathering
-  // such as duration, total num of streams, frames, etc.
-  absl::StatusOr<std::unique_ptr<FrameReader>> frame_reader =
-      FrameReader::Create(input_path);
-  if (!frame_reader.ok()) {
-    return frame_reader.status();
+  EnhancementPipelineConfig config{
+      .input_path = std::string(input_path),
+      .output_path =
+          (std::filesystem::path(output_dir) / "output.mp4").string(),
+      .temporal_scale_factor = 1,
+  };
+  return EnhancementPipeline::Run(config, /*interpolator_factory=*/nullptr,
+                                  &(*model));
+}
+
+absl::Status EnhanceVideoWithVfiInternal(const char* input_path,
+                                         const char* output_path,
+                                         int temporal_scale_factor,
+                                         int sampling_steps, int enable_upscale,
+                                         const char* grpc_endpoint) {
+  if (input_path == nullptr || output_path == nullptr) {
+    return absl::InvalidArgumentError(
+        "input_path and output_path must not be null");
   }
 
-  std::vector<StreamInfo> input_streams =
-      (*frame_reader)->media_info().streams;
-  for (StreamInfo& stream_info : input_streams) {
-    if (std::holds_alternative<VideoInfo>(stream_info.type_info)) {
-      // For now we just assume the output video stream has the same metadata
-      // except for upscaled dimensions. We will need to update this eventually
-      // once we support more dynamic metadata changes.
-      VideoInfo video_info = std::get<VideoInfo>(stream_info.type_info);
-      video_info.dim.width *= upscale_factor;
-      video_info.dim.height *= upscale_factor;
-      stream_info.type_info = video_info;
+  std::optional<ModelImpl> model;
+  if (enable_upscale != 0) {
+    absl::StatusOr<ModelImpl> loaded = LoadUpscalerModelFromEnv();
+    if (!loaded.ok()) {
+      return loaded.status();
     }
-  }
-  FrameWriter::InputParams input_params{.streams = input_streams};
-  std::string output_url = std::filesystem::path(output_dir) / "output.mp4";
-  FrameWriter::OutputParams output_params{.url = output_url};
-  absl::StatusOr<std::unique_ptr<FrameWriter>> frame_writer =
-      FrameWriter::Create(input_params, output_params);
-  if (!frame_writer.ok()) {
-    return frame_writer.status();
+    model.emplace(std::move(*loaded));
   }
 
-  int i = 0;
-  while (true) {
-    // TODO: Provide concurrency per stage by using multithreading + queues.
-    absl::StatusOr<std::unique_ptr<Frame>> frame =
-        (*frame_reader)->ReadNextFrame();
-    if (!frame.ok()) {
-      return frame.status();
+  InterpolatorFactory factory;
+  if (temporal_scale_factor > 1) {
+    if (grpc_endpoint == nullptr || *grpc_endpoint == '\0') {
+      return absl::InvalidArgumentError(
+          "grpc_endpoint must be non-empty when temporal_scale_factor > 1");
     }
-
-    if (*frame == nullptr) {
-      // Done reading
-      break;
-    }
-
-    StreamIndex stream_index = (*frame)->stream_index();
-    AVFrame* av_frame = (*frame)->frame();
-    // Look up the source codec from the reader's MediaInfo. The reader
-    // bounds-checks stream_index before tagging frames with it, so direct
-    // indexing here is safe.
-    AVCodecID codec_id = (*frame_reader)
-                             ->media_info()
-                             .streams[static_cast<int>(stream_index)]
-                             .codec_id;
-    spdlog::info(
-        "Decoded frame info: res ({}x{}), stream_index: {}, codec_id: {}, "
-        "pix_fmt: {}",
-        av_frame->width, av_frame->height, static_cast<int>(stream_index),
-        avcodec_get_name(codec_id),
-        av_get_pix_fmt_name(static_cast<AVPixelFormat>(av_frame->format)));
-
-    absl::StatusOr<std::unique_ptr<Frame>> upscaled =
-        upscaler.Upscale(frame->get());
-    if (!upscaled.ok()) {
-      return upscaled.status();
-    }
-
-    absl::Status write_status = (*frame_writer)->Write(std::move(*upscaled));
-    if (!write_status.ok()) {
-      return write_status;
-    }
+    std::shared_ptr<grpc::Channel> channel = grpc::CreateChannel(
+        std::string(grpc_endpoint), grpc::InsecureChannelCredentials());
+    factory = [channel = std::move(channel)](const InterpolationConfig& cfg)
+        -> absl::StatusOr<std::unique_ptr<Interpolator>> {
+      return LdfVfiClient::Create(channel, cfg);
+    };
   }
 
-  absl::Status flush_status = (*frame_writer)->Flush();
-  if (!flush_status.ok()) {
-    return flush_status;
-  }
+  EnhancementPipelineConfig config{
+      .input_path = std::string(input_path),
+      .output_path = std::string(output_path),
+      .temporal_scale_factor = temporal_scale_factor,
+      .sampling_steps = sampling_steps,
+  };
+  return EnhancementPipeline::Run(config, std::move(factory),
+                                  model.has_value() ? &(*model) : nullptr);
+}
 
-  return absl::OkStatus();
+int LogAndReturnCode(std::string_view api_name, const absl::Status& status) {
+  if (!status.ok()) {
+    spdlog::error("{} failed: {}", api_name, status.message());
+  }
+  return status.raw_code();
 }
 
 }  // namespace
-
 }  // namespace viduce::engine
 
 int DecodeVideo(const char* input_path) {
+  (void)input_path;
   spdlog::error("deprecated");
   return absl::UnimplementedError("Deprecated").raw_code();
 }
 
 int EnhanceVideo(const char* input_path, const char* output_dir) {
-  absl::Status status =
-      viduce::engine::EnhanceVideoInternal(input_path, output_dir);
-  if (!status.ok()) {
-    spdlog::error("EnhanceVideo failed: {}", status.message());
+  try {
+    return viduce::engine::LogAndReturnCode(
+        "EnhanceVideo",
+        viduce::engine::EnhanceVideoInternal(input_path, output_dir));
+  } catch (const std::exception& e) {
+    return viduce::engine::LogAndReturnCode("EnhanceVideo",
+                                            absl::InternalError(e.what()));
+  } catch (...) {
+    return viduce::engine::LogAndReturnCode(
+        "EnhanceVideo", absl::InternalError("Unknown C++ exception"));
   }
-  return status.raw_code();
+}
+
+int EnhanceVideoWithVfi(const char* input_path, const char* output_path,
+                        int temporal_scale_factor, int sampling_steps,
+                        int enable_upscale, const char* grpc_endpoint) {
+  try {
+    return viduce::engine::LogAndReturnCode(
+        "EnhanceVideoWithVfi",
+        viduce::engine::EnhanceVideoWithVfiInternal(
+            input_path, output_path, temporal_scale_factor, sampling_steps,
+            enable_upscale, grpc_endpoint));
+  } catch (const std::exception& e) {
+    return viduce::engine::LogAndReturnCode("EnhanceVideoWithVfi",
+                                            absl::InternalError(e.what()));
+  } catch (...) {
+    return viduce::engine::LogAndReturnCode(
+        "EnhanceVideoWithVfi", absl::InternalError("Unknown C++ exception"));
+  }
 }
 
 int ReceiveFrame(const uint8_t* data, size_t size) {
+  (void)data;
+  (void)size;
   spdlog::error("unimplemented");
   return absl::UnimplementedError("unimplemented").raw_code();
 }

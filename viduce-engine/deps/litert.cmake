@@ -30,6 +30,10 @@ endif()
 
 # Add the SDK source tree to our project
 add_subdirectory(${litert_cc_sdk_SOURCE_DIR} ${litert_cc_sdk_BINARY_DIR})
+# litert_cc_api uses absl::flat_hash_set/absl::check without declaring them on
+# its own CMake target; attach them directly so link order always places them
+# after liblitert_cc_api.a.
+target_link_libraries(litert_cc_api PUBLIC absl::check absl::flat_hash_set)
 add_library(litert INTERFACE)
 target_link_libraries(litert INTERFACE litert_cc_api absl::check absl::flat_hash_set)
 target_include_directories(litert INTERFACE ${litert_cc_sdk_SOURCE_DIR} ${CMAKE_BINARY_DIR}/opencl_headers)

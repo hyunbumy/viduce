@@ -69,6 +69,24 @@ target_link_libraries(enhancement_pipeline_test
 )
 gtest_discover_tests(enhancement_pipeline_test)
 
+add_executable(engine_api_test engine_api_test.cc)
+target_link_libraries(engine_api_test
+    PRIVATE
+    absl::status
+    absl::status_matchers
+    absl::str_format
+    absl::strings
+    engine_api
+    frame
+    frame_reader
+    gRPC::grpc++
+    gtest_main
+    proto_grpc
+    rt
+    shm_buffer
+)
+gtest_discover_tests(engine_api_test)
+
 add_subdirectory(interpolate)
 add_subdirectory(upscale)
 
