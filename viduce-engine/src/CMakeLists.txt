@@ -10,7 +10,12 @@ viduce_proto_library(ldfvfi_service_proto ldfvfi/v1/service.proto)
 add_library(engine_service_impl STATIC engine_service_impl.cc)
 target_include_directories(engine_service_impl PUBLIC ../include)
 target_link_libraries(engine_service_impl PUBLIC engine_service_proto engine_session)
-target_link_libraries(engine_service_impl PRIVATE absl::status absl::statusor)
+target_link_libraries(engine_service_impl
+    PRIVATE
+    absl::status
+    absl::statusor
+    Boost::uuid
+)
 
 # Ingest -> engine wire format headers, shared with viduce-ingest from the
 # repo-root protocol/wire/ tree. Include as "wire/ingest/frame_header.h".

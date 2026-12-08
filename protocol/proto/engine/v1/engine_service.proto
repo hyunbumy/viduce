@@ -8,10 +8,11 @@ service EngineService {
   rpc CreateSession(CreateSessionRequest) returns (CreateSessionResponse);
 }
 
+message CreateSessionRequest {}
+
 // Next ID: 2
-message CreateSessionRequest {
-  // Socket path for the Engine session
+message CreateSessionResponse {
+  // Path of the Unix socket the engine listens on for this session. Ingest
+  // connects to it and writes frames.
   optional string socket_path = 1;
 }
-
-message CreateSessionResponse {}

@@ -1,6 +1,6 @@
 use libc::c_int;
 use std::io::Write;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::time::Duration;
 use zerocopy::IntoBytes;
 
@@ -41,18 +41,19 @@ async fn main() -> anyhow::Result<()> {
     moq_native::Log::new(tracing::Level::DEBUG).init()?;
 
     // Connect to Engine client
-    let uds_path = "/tmp/engine.sock";
     let mut engine_client =
         engine_proto::engine_service_client::EngineServiceClient::connect("http://localhost:50051")
             .await?;
-    let request = tonic::Request::new(engine_proto::CreateSessionRequest {
-        socket_path: Some(uds_path.to_string()),
-    });
-    let response = engine_client.create_session(request).await?;
+    let request = tonic::Request::new(engine_proto::CreateSessionRequest {});
+    let response = engine_client.create_session(request).await?.into_inner();
     tracing::info!("engine session created: {:?}", response);
 
-    // Init Unix Domain Socket
-    let mut uds = UnixStream::connect(uds_path)?;
+    // Init Unix Domain Socket. The engine listens on it once CreateSession
+    // returns.
+    let uds_path = response
+        .socket_path
+        .ok_or_else(|| anyhow::anyhow!("engine returned no socket path"))?;
+    let mut uds = UnixStream::connect(&uds_path)?;
 
     // Set up MoQ
     let origin_producer = moq_net::Origin::random().produce();

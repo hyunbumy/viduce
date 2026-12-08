@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "absl/flags/flag.h"
 #include "absl/flags/parse.h"
@@ -13,6 +14,10 @@ ABSL_FLAG(std::string, grpc_address, "0.0.0.0:50051",
           "Address the EngineService gRPC server listens on.");
 
 namespace {
+
+// Directory holding session sockets. Must be visible to ingest.
+// TODO: Make this configurable so ingest can run in another container.
+constexpr std::string_view kSocketDir = "/tmp";
 
 // Shutdown is driven by sigwait() rather than a std::signal handler. A handler
 // may only set a sig_atomic_t or lock-free atomic -- it cannot call
@@ -47,7 +52,7 @@ int main(int argc, char** argv) {
 
   const sigset_t signals = BlockShutdownSignals();
 
-  viduce::engine::EngineServiceImpl service;
+  viduce::engine::EngineServiceImpl service(kSocketDir);
   grpc::ServerBuilder builder;
   // Without this gRPC sets SO_REUSEPORT and silently shares a port in use.
   builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
