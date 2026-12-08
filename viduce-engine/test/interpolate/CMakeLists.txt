@@ -1,3 +1,17 @@
+add_executable(chunk_buffer_test chunk_buffer_test.cc)
+target_link_libraries(chunk_buffer_test
+    PRIVATE
+    absl::status
+    absl::status_matchers
+    absl::statusor
+    avutil
+    chunk_buffer
+    frame
+    GTest::gmock
+    GTest::gtest_main
+)
+gtest_discover_tests(chunk_buffer_test)
+
 add_executable(shm_buffer_test shm_buffer_test.cc)
 target_link_libraries(shm_buffer_test
     PRIVATE

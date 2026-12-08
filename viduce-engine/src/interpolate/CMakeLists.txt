@@ -1,3 +1,14 @@
+add_library(chunk_buffer STATIC chunk_buffer.cc)
+target_include_directories(chunk_buffer PUBLIC ../../include)
+target_link_libraries(chunk_buffer
+    PUBLIC
+    absl::statusor
+    frame
+    PRIVATE
+    absl::status
+    avutil
+)
+
 add_library(shm_buffer STATIC shm_buffer.cc)
 target_include_directories(shm_buffer PUBLIC ../../include)
 target_link_libraries(shm_buffer
