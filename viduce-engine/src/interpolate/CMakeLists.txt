@@ -43,3 +43,19 @@ target_link_libraries(ldf_vfi_client
     shm_frame_packer
     spdlog::spdlog
 )
+
+add_executable(interpolate_demo interpolate_demo.cc)
+target_link_libraries(interpolate_demo
+    PRIVATE
+    absl::flags
+    absl::flags_parse
+    absl::status
+    absl::statusor
+    avutil
+    frame
+    frame_reader
+    frame_writer
+    gRPC::grpc++
+    ldf_vfi_client
+    spdlog::spdlog
+)
