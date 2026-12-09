@@ -43,7 +43,7 @@ target_link_libraries(ldf_vfi_client_test
     GTest::gmock
     GTest::gtest_main
     ldf_vfi_client
-    proto_grpc
+    ldfvfi_service_proto
     rt
     shm_buffer
 )

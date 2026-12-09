@@ -33,7 +33,7 @@ target_link_libraries(ldf_vfi_client
     avutil
     frame
     gRPC::grpc++
-    proto_grpc
+    ldfvfi_service_proto
     PRIVATE
     absl::cleanup
     absl::status
