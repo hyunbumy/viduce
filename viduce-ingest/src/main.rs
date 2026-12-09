@@ -1,7 +1,11 @@
 use libc::c_int;
+use std::io::Write;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
+use zerocopy::IntoBytes;
 
 mod engine_proto;
+mod frame_header;
 
 // IMPORTANT: Make sure to set the LD_LIBRARY_PATH correctly to locate the
 // dynamic lib.
@@ -10,7 +14,7 @@ unsafe extern "C" {
     fn ReceiveFrame(data: *const u8, size: usize) -> c_int;
 }
 
-fn process(frame: moq_mux::container::Frame) -> anyhow::Result<()> {
+fn process(uds: &mut UnixStream, frame: moq_mux::container::Frame) -> anyhow::Result<()> {
     tracing::info!(
         timestamp = ?frame.timestamp,
         keyframe = frame.keyframe,
@@ -18,8 +22,16 @@ fn process(frame: moq_mux::container::Frame) -> anyhow::Result<()> {
         "received frame"
     );
 
-    let res = unsafe { ReceiveFrame(frame.payload.as_ptr(), frame.payload.len()) };
-    tracing::info!("engine response: {res}");
+    let header = frame_header::FrameHeader::new(
+        frame.payload.len() as u32,
+        frame_header::HeaderFlags {
+            is_keyframe: frame.keyframe,
+        },
+        frame.timestamp.as_millis() as u64,
+    );
+
+    uds.write_all(header.to_wire().as_bytes())?;
+    uds.write_all(&frame.payload)?;
 
     Ok(())
 }
@@ -29,14 +41,18 @@ async fn main() -> anyhow::Result<()> {
     moq_native::Log::new(tracing::Level::DEBUG).init()?;
 
     // Connect to Engine client
+    let uds_path = "/tmp/engine.sock";
     let mut engine_client =
         engine_proto::engine_service_client::EngineServiceClient::connect("http://localhost:50051")
             .await?;
     let request = tonic::Request::new(engine_proto::CreateSessionRequest {
-        socket_path: Some("/tmp/engine.sock".to_string()),
+        socket_path: Some(uds_path.to_string()),
     });
     let response = engine_client.create_session(request).await?;
     tracing::info!("engine session created: {:?}", response);
+
+    // Init Unix Domain Socket
+    let mut uds = UnixStream::connect(uds_path)?;
 
     // Set up MoQ
     let origin_producer = moq_net::Origin::random().produce();
@@ -113,7 +129,7 @@ async fn main() -> anyhow::Result<()> {
     loop {
         match ordered.read().await {
             Ok(Some(frame)) => {
-                process(frame)?;
+                process(&mut uds, frame)?;
             }
             Ok(None) => {
                 tracing::info!("track closed");
