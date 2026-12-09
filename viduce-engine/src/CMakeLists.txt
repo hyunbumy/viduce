@@ -3,10 +3,11 @@
 add_subdirectory(upscale)
 
 # C++ protobuf/gRPC code for EngineService, generated into the build tree from
-# the repo-root proto/ tree. Protobuf/gRPC discovery and GRPC_CPP_PLUGIN come
-# from deps/grpc.cmake. protoc is invoked directly because CMake 3.25's
-# protobuf_generate assumes protos live under the current source directory.
-set(ENGINE_SERVICE_PROTO_ROOT "${CMAKE_SOURCE_DIR}/../proto")
+# the repo-root protocol/proto/ tree. Protobuf/gRPC discovery and
+# GRPC_CPP_PLUGIN come from deps/grpc.cmake. protoc is invoked directly because
+# CMake 3.25's protobuf_generate assumes protos live under the current source
+# directory.
+set(ENGINE_SERVICE_PROTO_ROOT "${CMAKE_SOURCE_DIR}/../protocol/proto")
 set(ENGINE_SERVICE_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/proto_gen")
 set(ENGINE_SERVICE_PROTO "${ENGINE_SERVICE_PROTO_ROOT}/engine/v1/engine_service.proto")
 set(ENGINE_SERVICE_GEN "${ENGINE_SERVICE_GEN_DIR}/engine/v1/engine_service")
@@ -39,9 +40,9 @@ target_link_libraries(engine_service_impl PUBLIC engine_service_proto engine_ses
 target_link_libraries(engine_service_impl PRIVATE absl::status absl::statusor)
 
 # Ingest -> engine wire format headers, shared with viduce-ingest from the
-# repo-root wire/ tree. Include as "ingest/frame_header.h".
+# repo-root protocol/wire/ tree. Include as "wire/ingest/frame_header.h".
 add_library(wire_ingest INTERFACE)
-target_include_directories(wire_ingest INTERFACE "${CMAKE_SOURCE_DIR}/../wire")
+target_include_directories(wire_ingest INTERFACE "${CMAKE_SOURCE_DIR}/../protocol")
 
 add_library(engine_session STATIC engine_session.cpp)
 target_include_directories(engine_session PUBLIC ../include)
@@ -101,8 +102,8 @@ target_link_libraries(frame_writer
 target_link_libraries(frame_writer PRIVATE frame util)
 
 # Protobuf & gRPC code generation for LDF-VFI service
-set(PROTO_FILE "${CMAKE_SOURCE_DIR}/../proto/ldfvfi/v1/service.proto")
-set(PROTO_DIR "${CMAKE_SOURCE_DIR}/../proto")
+set(PROTO_FILE "${CMAKE_SOURCE_DIR}/../protocol/proto/ldfvfi/v1/service.proto")
+set(PROTO_DIR "${CMAKE_SOURCE_DIR}/../protocol/proto")
 set(PROTO_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/proto")
 file(MAKE_DIRECTORY ${PROTO_GEN_DIR}/ldfvfi/v1)
 

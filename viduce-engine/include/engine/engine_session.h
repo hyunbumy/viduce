@@ -19,8 +19,8 @@ namespace viduce::engine {
 // - Rewrite it as a C-compatible header (<stdint.h> types, naturally aligned
 //   instead of #pragma pack) with header_size/version/type fields so it can
 //   evolve by appending fields.
-// - Move it to a shared top-level wire/ directory (e.g. wire/ingest/), next to
-//   proto/ rather than inside it.
+// - Move it to the shared protocol/wire/ directory (e.g.
+//   protocol/wire/ingest/), next to protocol/proto/.
 // - Include it directly in the engine and generate the Rust definition with
 //   bindgen in viduce-ingest's build.rs.
 // - Document the layout in a spec and test both sides against shared
