@@ -11,6 +11,7 @@ from ldfvfi.proto.service_pb2_grpc import add_LdfVfiServiceServicer_to_server
 from ldfvfi.server.model_holder import ModelHolder, create_mock_model_holder
 from ldfvfi.server.model_loader import load_ldfvfi_model
 from ldfvfi.server.service import LdfVfiService
+from ldfvfi.server.session import VALID_RUN_MODES
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,17 +27,44 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-dir", type=str, default="models", help="Directory containing model checkpoints")
     parser.add_argument("--config-path", type=str, default=None, help="Path to DiT model configuration JSON")
     parser.add_argument("--device", type=str, default="cuda", help="Target PyTorch execution device (e.g. cuda, cpu)")
-    parser.add_argument("--mock", action="store_true", help="Run with mock model on CPU (for testing without GPU)")
+    parser.add_argument(
+        "--mode",
+        choices=VALID_RUN_MODES,
+        default=None,
+        help=(
+            "Interpolation run mode: 'ldfvfi' (real diffusion model), "
+            "'blend' (fast CPU linear frame blending), or "
+            "'mock' (SkipConcatSession with mock model on CPU). Defaults to 'ldfvfi'."
+        ),
+    )
+    parser.add_argument(
+        "--mock",
+        action="store_true",
+        help="Shorthand for --mode mock (run with mock model on CPU)",
+    )
     parser.add_argument("--workers", type=int, default=2, help="Number of gRPC worker threads")
     return parser
+
+
+def resolve_run_mode(args: argparse.Namespace) -> str:
+    if args.mock and args.mode not in (None, "mock"):
+        raise ValueError(f"Cannot combine --mock with --mode {args.mode}")
+    if args.mock:
+        return "mock"
+    return args.mode or "ldfvfi"
 
 
 def serve(args: Optional[argparse.Namespace] = None) -> None:
     if args is None:
         args = build_parser().parse_args()
 
+    mode = resolve_run_mode(args)
+
     # 1. Initialize model holder
-    if args.mock:
+    model_holder: Optional[ModelHolder] = None
+    if mode == "blend":
+        logger.info("Running in CPU linear-blend mode (no model weights loaded)")
+    elif mode == "mock":
         logger.info("Initializing mock model holder on CPU")
         model_holder = create_mock_model_holder()
     else:
@@ -49,7 +77,7 @@ def serve(args: Optional[argparse.Namespace] = None) -> None:
         model_holder = ModelHolder(model=model, device=args.device)
 
     # 2. Instantiate servicer and gRPC server
-    servicer = LdfVfiService(model_holder=model_holder)
+    servicer = LdfVfiService(model_holder=model_holder, mode=mode)
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=args.workers))
     add_LdfVfiServiceServicer_to_server(servicer, server)
 
