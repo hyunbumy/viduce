@@ -4,10 +4,12 @@ from typing import Any, Optional, Tuple
 import torch
 
 from ldfvfi.proto import MediaMetadata, VfiParameters
-from ldfvfi.server.session_runner import SkipConcatSession
+from ldfvfi.server.session_runner import LinearBlendSession, SkipConcatSession
 from ldfvfi.server.shm import ShmReader, ShmWriter
 
 logger = logging.getLogger(__name__)
+
+VALID_RUN_MODES = ("ldfvfi", "blend", "mock")
 
 
 class VfiSession:
@@ -22,7 +24,10 @@ class VfiSession:
         device: str = "cpu",
         dtype: torch.dtype = torch.float32,
         max_input_frames: int = 30,
+        mode: str = "ldfvfi",
     ):
+        if mode not in VALID_RUN_MODES:
+            raise ValueError(f"Invalid mode '{mode}'; expected one of {VALID_RUN_MODES}")
         if not session_id:
             raise ValueError("session_id is required")
         if params is None:
@@ -56,13 +61,20 @@ class VfiSession:
         input_size = self.max_input_frames * self.width * self.height * self.channels
         output_size = self.max_output_frames * self.width * self.height * self.channels
 
-        self.runner = SkipConcatSession(
-            session_id=session_id,
-            params=params,
-            model=model,
-            device=device,
-            dtype=dtype,
-        )
+        self.mode = mode
+        if mode == "blend":
+            self.runner = LinearBlendSession(
+                session_id=session_id,
+                params=params,
+            )
+        else:
+            self.runner = SkipConcatSession(
+                session_id=session_id,
+                params=params,
+                model=model,
+                device=device,
+                dtype=dtype,
+            )
         self.shm_reader = ShmReader(
             shm_name=self.input_shm_name,
             width=self.width,

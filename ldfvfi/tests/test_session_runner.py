@@ -3,7 +3,7 @@ import pytest
 import torch
 
 from ldfvfi.proto import VfiParameters
-from ldfvfi.server.session_runner import SkipConcatSession, compute_schedule
+from ldfvfi.server.session_runner import LinearBlendSession, SkipConcatSession, compute_schedule
 from ldfvfi.testing.mock_model import MockModel
 
 
@@ -143,3 +143,60 @@ def test_session_cleanup(session_params):
     assert session.x0_prev is None
     assert session.x0_skip is None
     assert session.x0_prev_ is None
+
+
+def test_linear_blend_exact_values():
+    params = VfiParameters(temporal_scale_factor=4, sampling_steps=1)
+    session = LinearBlendSession(session_id="blend-exact", params=params)
+    f0 = torch.zeros((1, 3, 8, 8), dtype=torch.uint8)
+    f1 = torch.full((1, 3, 8, 8), 100, dtype=torch.uint8)
+    f2 = torch.full((1, 3, 8, 8), 200, dtype=torch.uint8)
+
+    out = session.interpolate_chunk(
+        chunk_index=0, input_tensor=torch.cat([f0, f1, f2], dim=0), is_last=True
+    )
+    assert out.shape == (9, 3, 8, 8)
+    assert out.dtype == torch.uint8
+    expected = [0, 25, 50, 75, 100, 125, 150, 175, 200]
+    for i, val in enumerate(expected):
+        assert torch.all(out[i] == val), f"frame {i}: expected {val}, got {out[i, 0, 0, 0]}"
+
+
+def test_linear_blend_is_chunk_size_invariant():
+    params = VfiParameters(temporal_scale_factor=4, sampling_steps=1)
+    torch.manual_seed(0)
+    full_input = torch.randint(0, 256, (7, 3, 12, 16), dtype=torch.uint8)
+
+    single_session = LinearBlendSession(session_id="blend-single", params=params)
+    expected = single_session.interpolate_chunk(
+        chunk_index=0, input_tensor=full_input, is_last=True
+    )
+    assert expected.shape == ((7 - 1) * 4 + 1, 3, 12, 16)
+
+    for chunk_size in (1, 2, 3, 5):
+        session = LinearBlendSession(session_id=f"blend-{chunk_size}", params=params)
+        pieces = []
+        chunk_idx = 0
+        for start in range(0, full_input.shape[0], chunk_size):
+            end = min(start + chunk_size, full_input.shape[0])
+            is_last = end == full_input.shape[0]
+            pieces.append(
+                session.interpolate_chunk(
+                    chunk_index=chunk_idx,
+                    input_tensor=full_input[start:end],
+                    is_last=is_last,
+                )
+            )
+            chunk_idx += 1
+        actual = torch.cat(pieces, dim=0)
+        assert torch.equal(actual, expected), f"mismatch for chunk_size={chunk_size}"
+        assert session._prev_frame is None
+
+
+def test_linear_blend_scale_one_passthrough():
+    params = VfiParameters(temporal_scale_factor=1, sampling_steps=1)
+    session = LinearBlendSession(session_id="blend-sf1", params=params)
+    inp = torch.randint(0, 256, (4, 3, 8, 8), dtype=torch.uint8)
+    out0 = session.interpolate_chunk(chunk_index=0, input_tensor=inp[:2], is_last=False)
+    out1 = session.interpolate_chunk(chunk_index=1, input_tensor=inp[2:], is_last=True)
+    assert torch.equal(torch.cat([out0, out1], dim=0), inp)
