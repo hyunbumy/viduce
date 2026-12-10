@@ -27,10 +27,22 @@ services:
     working_dir: /usr/src/viduce
     ports:
       - "45173:5173" # Vite dev server (host 45173 -> container 5173)
+    # Default container /dev/shm is 64 MB, which is too small for high-res
+    # LDF-VFI shared-memory frame buffers.
+    shm_size: "2gb"
     volumes:
       - .:/usr/src/viduce # live-mount the repo
+      # Mount shadowing: Linux VFS applies mounts from parent to child path and
+      # resolves lookups to the topmost mount. Mounting a named volume over
+      # /usr/src/viduce/ldfvfi/.venv hides the host's .venv inside the container
+      # so `uv` reads/writes only to the container's persistent volume without
+      # polluting or being broken by the host's virtualenv.
+      - ldfvfi-venv:/usr/src/viduce/ldfvfi/.venv
     command: ["sleep", "infinity"] # idle so you can `exec dev bash`
     stdin_open: true
     tty: true
     depends_on:
       - relay
+
+volumes:
+  ldfvfi-venv:
