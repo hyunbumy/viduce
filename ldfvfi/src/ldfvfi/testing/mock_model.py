@@ -34,8 +34,10 @@ class MockEncoder:
         nt = 3  # 60 // 20
         nh = 1
         nw = 1
+        h_lat = max(1, (x.shape[-2] + 7) // 8) if x.dim() >= 2 else self.h_lat
+        w_lat = max(1, (x.shape[-1] + 7) // 8) if x.dim() >= 2 else self.w_lat
         return torch.zeros(
-            (b, nt, nh, nw, self.channels, self.t_tile, self.h_lat, self.w_lat),
+            (b, nt, nh, nw, self.channels, self.t_tile, h_lat, w_lat),
             dtype=x.dtype,
             device=x.device,
         )

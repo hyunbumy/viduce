@@ -278,3 +278,68 @@ class SkipConcatSession:
         self.cleanup_latents()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+class LinearBlendSession:
+    """Fast CPU linear frame-blending runner with exact cross-chunk continuity.
+
+    Produces chunk-size-invariant output: for an N-frame stream at factor `sf`,
+    emits `(N - 1) * sf + 1` frames spanning F_0..F_{N-1} regardless of how the
+    stream is partitioned into chunks:
+      - Chunk 0 emits F_0 followed by `sf` blended steps (alpha = 1/sf .. 1.0)
+        for each consecutive pair in the chunk (`(T_in - 1) * sf + 1` frames).
+      - Subsequent chunks prepend the cached tail frame of the previous chunk
+        and emit `sf` blended steps per pair (`T_in * sf` frames).
+    """
+
+    def __init__(self, session_id: str, params: VfiParameters):
+        self.session_id = session_id
+        self.temporal_sf = (
+            params.temporal_scale_factor if params.temporal_scale_factor > 0 else 4
+        )
+        self._prev_frame: Optional[torch.Tensor] = None
+
+    def interpolate_chunk(
+        self,
+        chunk_index: int,
+        input_tensor: torch.Tensor,
+        is_last: bool = False,
+    ) -> torch.Tensor:
+        if input_tensor.dim() != 4 or input_tensor.shape[0] == 0:
+            raise ValueError(
+                f"Expected non-empty 4D tensor [T, C, H, W], got {tuple(input_tensor.shape)}"
+            )
+
+        frames_f = input_tensor.to(dtype=torch.float32)
+        outputs = []
+
+        if chunk_index == 0 or self._prev_frame is None:
+            outputs.append(input_tensor[0:1].clone())
+            seq = frames_f
+        else:
+            seq = torch.cat([self._prev_frame.unsqueeze(0), frames_f], dim=0)
+
+        num_pairs = seq.shape[0] - 1
+        if num_pairs > 0:
+            # Alphas in (0, 1]: 1/sf, 2/sf, ..., sf/sf (= 1.0).
+            alphas = torch.arange(
+                1, self.temporal_sf + 1, dtype=torch.float32, device=seq.device
+            ).view(1, self.temporal_sf, 1, 1, 1) / float(self.temporal_sf)
+            a = seq[:-1].unsqueeze(1)  # [P, 1, C, H, W]
+            b = seq[1:].unsqueeze(1)  # [P, 1, C, H, W]
+            blended = (
+                ((1.0 - alphas) * a + alphas * b).round().clamp(0, 255).to(torch.uint8)
+            )
+            outputs.append(
+                blended.reshape(num_pairs * self.temporal_sf, *input_tensor.shape[1:])
+            )
+
+        if is_last:
+            self._prev_frame = None
+        else:
+            self._prev_frame = frames_f[-1].clone()
+
+        return torch.cat(outputs, dim=0)
+
+    def cleanup(self) -> None:
+        self._prev_frame = None
