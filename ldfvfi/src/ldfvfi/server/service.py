@@ -23,8 +23,13 @@ logger = logging.getLogger(__name__)
 class LdfVfiService(LdfVfiServiceServicer):
     """gRPC servicer for orchestrating LDF-VFI frame interpolation over shared memory."""
 
-    def __init__(self, model_holder: ModelHolder):
+    def __init__(
+        self,
+        model_holder: Optional[ModelHolder] = None,
+        mode: str = "ldfvfi",
+    ):
         self.model_holder = model_holder
+        self.mode = mode
         self._lock = threading.RLock()
         self._active_session: Optional[VfiSession] = None
 
@@ -40,7 +45,8 @@ class LdfVfiService(LdfVfiServiceServicer):
                     )
                 finally:
                     self._active_session = None
-                    self.model_holder.purge_cache()
+                    if self.model_holder is not None:
+                        self.model_holder.purge_cache()
 
     def CreateSession(
         self, request: CreateSessionRequest, context: grpc.ServicerContext
@@ -76,9 +82,10 @@ class LdfVfiService(LdfVfiServiceServicer):
                     session_id=session_id,
                     params=request.params,
                     media_metadata=metadata,
-                    model=self.model_holder.model,
-                    device=self.model_holder.device,
-                    dtype=self.model_holder.dtype,
+                    model=self.model_holder.model if self.model_holder is not None else None,
+                    device=self.model_holder.device if self.model_holder is not None else "cpu",
+                    dtype=self.model_holder.dtype if self.model_holder is not None else torch.float32,
+                    mode=self.mode,
                 )
                 logger.info(f"Session '{session_id}' created successfully")
                 return CreateSessionResponse(session_id=session_id)
@@ -118,7 +125,8 @@ class LdfVfiService(LdfVfiServiceServicer):
                 )
             except torch.cuda.OutOfMemoryError as e:
                 logger.error(f"CUDA OOM in session '{session_id}': {e}")
-                self.model_holder.purge_cache()
+                if self.model_holder is not None:
+                    self.model_holder.purge_cache()
                 context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, f"CUDA OOM: {e}")
             except Exception as e:
                 logger.error(f"Error during chunk interpolation in session '{session_id}': {e}")
