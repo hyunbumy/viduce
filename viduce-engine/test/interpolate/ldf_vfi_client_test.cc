@@ -253,6 +253,8 @@ TEST_F(LdfVfiClientTest, CreateRejectsInvalidArgumentsWithoutRpc) {
       LdfVfiClient::Create(channel_, valid_config,
                            {.close_timeout = std::chrono::milliseconds(-1)}),
       StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(LdfVfiClient::Create(channel_, valid_config, {.chunk_size = 0}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_THAT(LdfVfiClient::Create(channel_, {.width = 0, .height = 8}),
               StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_THAT(
@@ -270,7 +272,23 @@ TEST_F(LdfVfiClientTest, CreateRejectsInvalidArgumentsWithoutRpc) {
   EXPECT_EQ(service_.create_count_, 0);
 }
 
-TEST_F(LdfVfiClientTest, FullLifecycleMultiChunkInterpolateAndDestroy) {
+TEST_F(LdfVfiClientTest, AutoDerivesChunkSizeFromModelWindowAndShmCapacity) {
+  // FakeLdfVfiService allocates 10 input SHM slots.
+  // temporal_scale_factor=4 -> min(60 / 4, 10) = 10.
+  auto clamped = LdfVfiClient::Create(
+      channel_, {.width = 8, .height = 6, .temporal_scale_factor = 4});
+  ABSL_ASSERT_OK(clamped);
+  EXPECT_EQ((*clamped)->chunk_size(), 10);
+  clamped->reset();
+
+  // temporal_scale_factor=12 -> min(60 / 12, 10) = 5.
+  auto from_window = LdfVfiClient::Create(
+      channel_, {.width = 8, .height = 6, .temporal_scale_factor = 12});
+  ABSL_ASSERT_OK(from_window);
+  EXPECT_EQ((*from_window)->chunk_size(), 5);
+}
+
+TEST_F(LdfVfiClientTest, FullLifecycleMultiChunkPushFlushAndDestroy) {
   InterpolationConfig config{
       .width = 8,
       .height = 6,
@@ -279,8 +297,9 @@ TEST_F(LdfVfiClientTest, FullLifecycleMultiChunkInterpolateAndDestroy) {
       .stream_index = StreamIndex{1},
       .output_pix_fmt = AV_PIX_FMT_RGB24,
   };
-  auto client = LdfVfiClient::Create(channel_, config);
+  auto client = LdfVfiClient::Create(channel_, config, {.chunk_size = 2});
   ABSL_ASSERT_OK(client);
+  EXPECT_EQ((*client)->chunk_size(), 2);
   EXPECT_EQ(service_.last_create_req_.media_metadata().width(), 8);
   EXPECT_EQ(service_.last_create_req_.media_metadata().height(), 6);
   EXPECT_EQ(service_.last_create_req_.media_metadata().channels(), 3);
@@ -296,10 +315,17 @@ TEST_F(LdfVfiClientTest, FullLifecycleMultiChunkInterpolateAndDestroy) {
   ABSL_ASSERT_OK(f1);
   ABSL_ASSERT_OK(f2);
 
-  // Chunk 0 (non-last).
-  absl::StatusOr<std::vector<std::unique_ptr<Frame>>> chunk0 =
-      (*client)->InterpolateChunk({f0->get(), f1->get()},
-                                  /*is_last_chunk=*/false);
+  // First two frames buffer (1-frame lookahead prevents eager non-last RPC).
+  auto push0 = (*client)->PushFrame(std::move(*f0));
+  ABSL_ASSERT_OK(push0);
+  EXPECT_TRUE(push0->empty());
+  auto push1 = (*client)->PushFrame(std::move(*f1));
+  ABSL_ASSERT_OK(push1);
+  EXPECT_TRUE(push1->empty());
+  EXPECT_EQ(service_.interpolate_count_, 0);
+
+  // Third frame triggers Chunk 0 (frames 0..1, non-last).
+  auto chunk0 = (*client)->PushFrame(std::move(*f2));
   ABSL_ASSERT_OK(chunk0);
   ASSERT_EQ(chunk0->size(), 4);
   EXPECT_EQ(service_.last_chunk_req_.chunk_index(), 0);
@@ -315,9 +341,8 @@ TEST_F(LdfVfiClientTest, FullLifecycleMultiChunkInterpolateAndDestroy) {
   EXPECT_EQ((*chunk0)[2]->frame()->data[0][0], 150);
   EXPECT_EQ((*chunk0)[3]->frame()->data[0][0], 150);
 
-  // Chunk 1 (last) verifies monotonically increasing chunk_index.
-  absl::StatusOr<std::vector<std::unique_ptr<Frame>>> chunk1 =
-      (*client)->InterpolateChunk({f2->get()}, /*is_last_chunk=*/true);
+  // Flush triggers Chunk 1 (frame 2, last) with monotonically increasing index.
+  auto chunk1 = (*client)->Flush();
   ABSL_ASSERT_OK(chunk1);
   ASSERT_EQ(chunk1->size(), 2);
   EXPECT_EQ(service_.last_chunk_req_.chunk_index(), 1);
@@ -326,9 +351,69 @@ TEST_F(LdfVfiClientTest, FullLifecycleMultiChunkInterpolateAndDestroy) {
   EXPECT_EQ((*chunk1)[0]->frame()->data[0][0], 200);
   EXPECT_EQ((*chunk1)[1]->frame()->data[0][0], 200);
 
+  // Flush is idempotent, and PushFrame after Flush is rejected.
+  auto second_flush = (*client)->Flush();
+  ABSL_ASSERT_OK(second_flush);
+  EXPECT_TRUE(second_flush->empty());
+  EXPECT_EQ(service_.interpolate_count_, 2);
+
+  auto extra = MakeSolidRgbFrame(8, 6, 10);
+  ABSL_ASSERT_OK(extra);
+  EXPECT_THAT((*client)->PushFrame(std::move(*extra)),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
   EXPECT_EQ(service_.destroy_count_, 0);
   client->reset();
   EXPECT_EQ(service_.destroy_count_, 1);
+}
+
+TEST_F(LdfVfiClientTest, ExactMultipleEmitsNonLastThenLastWithoutEmptyTail) {
+  auto client = LdfVfiClient::Create(
+      channel_, {.width = 8, .height = 6, .temporal_scale_factor = 2},
+      {.chunk_size = 2});
+  ABSL_ASSERT_OK(client);
+
+  // 4 frames with chunk_size=2 -> chunk 0 (2 frames, non-last), then Flush
+  // sends chunk 1 (2 frames, last).
+  for (int i = 0; i < 4; ++i) {
+    auto f = MakeSolidRgbFrame(8, 6, static_cast<uint8_t>(20 * (i + 1)));
+    ABSL_ASSERT_OK(f);
+    auto out = (*client)->PushFrame(std::move(*f));
+    ABSL_ASSERT_OK(out);
+    if (i == 2) {
+      ASSERT_EQ(out->size(), 4);
+      EXPECT_EQ(service_.last_chunk_req_.chunk_index(), 0);
+      EXPECT_EQ(service_.last_chunk_req_.num_input_frames(), 2);
+      EXPECT_FALSE(service_.last_chunk_req_.is_last_chunk());
+    } else {
+      EXPECT_TRUE(out->empty());
+    }
+  }
+
+  auto last = (*client)->Flush();
+  ABSL_ASSERT_OK(last);
+  ASSERT_EQ(last->size(), 4);
+  EXPECT_EQ(service_.last_chunk_req_.chunk_index(), 1);
+  EXPECT_EQ(service_.last_chunk_req_.num_input_frames(), 2);
+  EXPECT_TRUE(service_.last_chunk_req_.is_last_chunk());
+  EXPECT_EQ((*last)[0]->frame()->data[0][0], 60);
+  EXPECT_EQ((*last)[2]->frame()->data[0][0], 80);
+  EXPECT_EQ(service_.interpolate_count_, 2);
+}
+
+TEST_F(LdfVfiClientTest, EmptyStreamFlushSendsNoRpcAndMarksFlushed) {
+  auto client = LdfVfiClient::Create(channel_, {.width = 8, .height = 6});
+  ABSL_ASSERT_OK(client);
+
+  auto out = (*client)->Flush();
+  ABSL_ASSERT_OK(out);
+  EXPECT_TRUE(out->empty());
+  EXPECT_EQ(service_.interpolate_count_, 0);
+
+  auto f0 = MakeSolidRgbFrame(8, 6, 10);
+  ABSL_ASSERT_OK(f0);
+  EXPECT_THAT((*client)->PushFrame(std::move(*f0)),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
 TEST_F(LdfVfiClientTest, UnpacksNonRgbOutputPixelFormat) {
@@ -341,7 +426,11 @@ TEST_F(LdfVfiClientTest, UnpacksNonRgbOutputPixelFormat) {
 
   auto f0 = MakeSolidRgbFrame(8, 6, 128);
   ABSL_ASSERT_OK(f0);
-  auto out = (*client)->InterpolateChunk({f0->get()}, /*is_last_chunk=*/true);
+  auto push_out = (*client)->PushFrame(std::move(*f0));
+  ABSL_ASSERT_OK(push_out);
+  EXPECT_TRUE(push_out->empty());
+
+  auto out = (*client)->Flush();
   ABSL_ASSERT_OK(out);
   ASSERT_EQ(out->size(), 2);
   EXPECT_EQ((*out)[0]->frame()->format, AV_PIX_FMT_YUV420P);
@@ -365,13 +454,13 @@ TEST_F(LdfVfiClientTest, DestructorClosesActiveSessionEvenWhenDestroyFails) {
 }
 
 TEST_F(LdfVfiClientTest, SequentialSessionsOnSameChannelStartAtChunkZero) {
-  auto f0 = MakeSolidRgbFrame(8, 6, 40);
-  ABSL_ASSERT_OK(f0);
-
   {
     auto first = LdfVfiClient::Create(channel_, {.width = 8, .height = 6});
     ABSL_ASSERT_OK(first);
-    ASSERT_THAT((*first)->InterpolateChunk({f0->get()}, false), IsOk());
+    auto f0 = MakeSolidRgbFrame(8, 6, 40);
+    ABSL_ASSERT_OK(f0);
+    ASSERT_THAT((*first)->PushFrame(std::move(*f0)), IsOk());
+    ASSERT_THAT((*first)->Flush(), IsOk());
     EXPECT_EQ(service_.last_chunk_req_.chunk_index(), 0);
   }
   EXPECT_EQ(service_.destroy_count_, 1);
@@ -379,13 +468,17 @@ TEST_F(LdfVfiClientTest, SequentialSessionsOnSameChannelStartAtChunkZero) {
   {
     auto second = LdfVfiClient::Create(channel_, {.width = 8, .height = 6});
     ABSL_ASSERT_OK(second);
-    ASSERT_THAT((*second)->InterpolateChunk({f0->get()}, true), IsOk());
+    auto f1 = MakeSolidRgbFrame(8, 6, 40);
+    ABSL_ASSERT_OK(f1);
+    ASSERT_THAT((*second)->PushFrame(std::move(*f1)), IsOk());
+    ASSERT_THAT((*second)->Flush(), IsOk());
     EXPECT_EQ(service_.last_chunk_req_.chunk_index(), 0);
   }
   EXPECT_EQ(service_.destroy_count_, 2);
 }
 
-TEST_F(LdfVfiClientTest, CreateDestroysRemoteSessionWhenShmOpenFails) {
+TEST_F(LdfVfiClientTest,
+       CreateDestroysRemoteSessionWhenShmOpenOrChunkSizeFails) {
   // Missing input SHM segment.
   service_.skip_input_shm_ = true;
   EXPECT_THAT(LdfVfiClient::Create(channel_, {.width = 8, .height = 6}),
@@ -416,12 +509,16 @@ TEST_F(LdfVfiClientTest, CreateDestroysRemoteSessionWhenShmOpenFails) {
               StatusIs(absl::StatusCode::kFailedPrecondition));
   EXPECT_EQ(service_.destroy_count_, 4);
   service_.undersize_output_shm_ = false;
+
+  // Explicit chunk_size exceeding daemon input SHM capacity (10 frames).
+  EXPECT_THAT(LdfVfiClient::Create(channel_, {.width = 8, .height = 6},
+                                   {.chunk_size = 11}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds input SHM capacity")));
+  EXPECT_EQ(service_.destroy_count_, 5);
 }
 
 TEST_F(LdfVfiClientTest, PropagatesGrpcErrorsAndValidatesInputsAndResponses) {
-  auto f0 = MakeSolidRgbFrame(8, 6, 10);
-  ABSL_ASSERT_OK(f0);
-
   // Server failure during CreateSession.
   service_.fail_create_ = true;
   EXPECT_THAT(
@@ -442,26 +539,39 @@ TEST_F(LdfVfiClientTest, PropagatesGrpcErrorsAndValidatesInputsAndResponses) {
   auto client = LdfVfiClient::Create(channel_, {.width = 8, .height = 6});
   ABSL_ASSERT_OK(client);
 
-  // Local input validation and pack failures do not send an RPC.
-  EXPECT_THAT((*client)->InterpolateChunk({}, false),
+  // Local frame validation errors do not buffer or send an RPC.
+  EXPECT_THAT((*client)->PushFrame(nullptr),
               StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_THAT((*client)->InterpolateChunk({nullptr}, false),
+  auto audio = Frame::Create(StreamIndex{1}, AVMEDIA_TYPE_AUDIO);
+  ABSL_ASSERT_OK(audio);
+  EXPECT_THAT((*client)->PushFrame(std::move(*audio)),
               StatusIs(absl::StatusCode::kInvalidArgument));
-  std::vector<Frame*> oversized_batch(11, f0->get());
-  EXPECT_THAT((*client)->InterpolateChunk(oversized_batch, false),
-              StatusIs(absl::StatusCode::kOutOfRange));
+  auto wrong_dim = MakeSolidRgbFrame(4, 4, 10);
+  ABSL_ASSERT_OK(wrong_dim);
+  EXPECT_THAT((*client)->PushFrame(std::move(*wrong_dim)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  auto unallocated = Frame::Create(StreamIndex{0}, AVMEDIA_TYPE_VIDEO);
+  ABSL_ASSERT_OK(unallocated);
+  (*unallocated)->frame()->width = 8;
+  (*unallocated)->frame()->height = 6;
+  EXPECT_THAT((*client)->PushFrame(std::move(*unallocated)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_EQ(service_.interpolate_count_, 0);
 
-  // OOM during InterpolateChunk does not advance chunk_index.
+  // Buffer one valid frame for RPC error tests on Flush().
+  auto f0 = MakeSolidRgbFrame(8, 6, 10);
+  ABSL_ASSERT_OK(f0);
+  ASSERT_THAT((*client)->PushFrame(std::move(*f0)), IsOk());
+
+  // OOM during Flush does not advance chunk_index or mark flushed.
   service_.fail_interpolate_ = true;
-  EXPECT_THAT(
-      (*client)->InterpolateChunk({f0->get()}, false),
-      StatusIs(absl::StatusCode::kResourceExhausted, HasSubstr("Mock OOM")));
+  EXPECT_THAT((*client)->Flush(), StatusIs(absl::StatusCode::kResourceExhausted,
+                                           HasSubstr("Mock OOM")));
   service_.fail_interpolate_ = false;
 
   // Daemon returning mismatched chunk_index is rejected.
   service_.override_chunk_index_ = 99;
-  EXPECT_THAT((*client)->InterpolateChunk({f0->get()}, false),
+  EXPECT_THAT((*client)->Flush(),
               StatusIs(absl::StatusCode::kInternal,
                        HasSubstr("mismatched chunk_index")));
   service_.override_chunk_index_.reset();
@@ -469,19 +579,20 @@ TEST_F(LdfVfiClientTest, PropagatesGrpcErrorsAndValidatesInputsAndResponses) {
   // Daemon returning non-positive or oversized num_output_frames is rejected.
   for (int32_t bad_count : {0, -1}) {
     service_.override_num_output_frames_ = bad_count;
-    EXPECT_THAT((*client)->InterpolateChunk({f0->get()}, false),
+    EXPECT_THAT((*client)->Flush(),
                 StatusIs(absl::StatusCode::kInternal,
                          HasSubstr("non-positive num_output_frames")));
   }
   service_.override_num_output_frames_ = 1000;
-  EXPECT_THAT((*client)->InterpolateChunk({f0->get()}, false),
+  EXPECT_THAT((*client)->Flush(),
               StatusIs(absl::StatusCode::kInternal,
                        HasSubstr("exceeding output SHM capacity")));
   service_.override_num_output_frames_.reset();
 
   // Retry succeeds with chunk_index still at 0.
-  ASSERT_THAT((*client)->InterpolateChunk({f0->get()}, true), IsOk());
+  ASSERT_THAT((*client)->Flush(), IsOk());
   EXPECT_EQ(service_.last_chunk_req_.chunk_index(), 0);
+  EXPECT_TRUE(service_.last_chunk_req_.is_last_chunk());
 
   client->reset();
   EXPECT_EQ(service_.destroy_count_, 1);
