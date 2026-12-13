@@ -110,5 +110,7 @@ set_target_properties(engine_api PROPERTIES
 
 add_executable(demo demo.cc)
 target_link_libraries(demo PRIVATE engine_api)
-target_compile_options(demo PRIVATE -fsanitize=address)
-target_link_options(demo PRIVATE -fsanitize=address)
+if (VIDUCE_SANITIZER STREQUAL "address")
+    target_compile_options(demo PRIVATE -fsanitize=address)
+    target_link_options(demo PRIVATE -fsanitize=address)
+endif()
