@@ -76,6 +76,20 @@ target_link_libraries(engine_session_test
 target_link_libraries(engine_session_test PRIVATE engine_session)
 gtest_discover_tests(engine_session_test PROPERTIES TIMEOUT 10)
 
+add_executable(session_ingest_test session_ingest_test.cc)
+target_link_libraries(session_ingest_test
+    PRIVATE
+    absl::status
+    absl::status_matchers
+    absl::statusor
+    gmock
+    gtest_main
+)
+target_link_libraries(session_ingest_test PRIVATE session_ingest)
+# Ingest that fails to stop hangs rather than fails; the timeout turns that into
+# a test failure.
+gtest_discover_tests(session_ingest_test PROPERTIES TIMEOUT 10)
+
 add_subdirectory(interpolate)
 add_subdirectory(upscale)
 
