@@ -39,6 +39,7 @@ class TestServerCLI(unittest.TestCase):
         self.assertIn("--mode", result.stdout)
         self.assertIn("--mock", result.stdout)
         self.assertIn("--uds", result.stdout)
+        self.assertIn("--vae-path", result.stdout)
 
     def test_resolve_run_mode(self):
         parser = build_parser()
