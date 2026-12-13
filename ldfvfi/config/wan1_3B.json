@@ -8,7 +8,7 @@
   "ffn_dim": 8960,
   "freq_dim": 256,
   "image_dim": null,
-  "in_channels": 16,
+  "in_channels": 36,
   "num_attention_heads": 12,
   "num_layers": 30,
   "out_channels": 16,

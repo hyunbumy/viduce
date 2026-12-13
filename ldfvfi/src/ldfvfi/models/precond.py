@@ -369,9 +369,9 @@ class LQProjSpatialTiledEncoder3D(ModelMixin, ConfigMixin, SpatialTiledEncoder3D
 
 class MaskSpatialTiledEncoder3D(SpatialTiledEncoder3D):
     def __init__(self, **kwargs):
-        assert kwargs.get('tile_sample_min_time') % 5 == 0, "tile_sample_min_time must be divisible by 5 for MaskSpatialTiledEncoder3D."
         super().__init__(**kwargs)
-        self.mask_encoder = MaskEncoder(kwargs.get('spatial_compression_ratio'))
+        assert self.tile_sample_min_time % 5 == 0, "tile_sample_min_time must be divisible by 5 for MaskSpatialTiledEncoder3D."
+        self.mask_encoder = MaskEncoder(self.spatial_compression_ratio)
     
     def _encode(self, x):
         bsz = x.shape[0]
@@ -607,27 +607,31 @@ class Wan2_1SpatialTiledConditionEncoder3D(SpatialTiledConditionEncoder3D):
 from .vae2_1_cond_v2 import WanVAECondition_ as WanVAECondition_v2
     
 class Wan2_1SpatialTiledConditionEncoder3Dv2(SpatialTiledConditionEncoder3D):
-    def __init__(self, vae_path, batch_size, **kwargs):
-        assert kwargs.get('tile_sample_min_time') % 5 == 0, "tile_sample_min_time must be divisible by 5 for CosmosSpatialTiledEncoder3D."
+    DEFAULT_VAE_CFG = dict(
+        dim=96,
+        z_dim=16,
+        dim_mult=[1, 2, 4, 4],
+        num_res_blocks=2,
+        attn_scales=[],
+        temperal_downsample=[False, True, True],
+        dropout=0.0,
+    )
+
+    def __init__(self, vae_path, batch_size=2, dtype=torch.bfloat16, vae_cfg=None, **kwargs):
         super().__init__(**kwargs)
+        assert self.tile_sample_min_time % 5 == 0, "tile_sample_min_time must be divisible by 5 for Wan2_1SpatialTiledConditionEncoder3Dv2."
         self.vae_path = vae_path
         self.vae = None
         self.batch_size = batch_size
-        self.dtype = torch.bfloat16
-    
+        self.dtype = dtype
+        self.vae_cfg = dict(self.DEFAULT_VAE_CFG if vae_cfg is None else vae_cfg)
+
     def init(self, device):
         if self.vae is None:
-            cfg = dict(
-                dim=96,
-                z_dim=16,
-                dim_mult=[1, 2, 4, 4],
-                num_res_blocks=2,
-                attn_scales=[],
-                temperal_downsample=[False, True, True],
-                dropout=0.0
-            )
-            self.vae = WanVAECondition_v2(**cfg)
-            print(self.vae.load_state_dict(torch.load(self.vae_path, map_location=device), strict=False))
+            self.vae = WanVAECondition_v2(**self.vae_cfg)
+            if self.vae_path is not None:
+                state_dict = torch.load(self.vae_path, map_location=device, weights_only=True)
+                self.vae.load_state_dict(state_dict, strict=False)
             self.vae.to(device=device, dtype=self.dtype).requires_grad_(False).eval()
 
             mean = [
