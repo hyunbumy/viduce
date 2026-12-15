@@ -161,6 +161,9 @@ class ShmWriter:
                 f"payload ({total_bytes})"
             )
 
+        if t == 0:
+            return 0
+
         # Direct memory copy into mapped buffer starting at byte 0
         dest_view = memoryview(self.shm.buf)[:total_bytes]
         dest_tensor = torch.frombuffer(dest_view, dtype=torch.uint8).view_as(hwc_tensor)

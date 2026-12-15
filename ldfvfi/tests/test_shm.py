@@ -63,6 +63,12 @@ class TestShmReaderWriter(unittest.TestCase):
             writer.write_tensor(too_big)
         writer.close()
 
+    def test_write_zero_frames_returns_zero(self):
+        writer = ShmWriter(self.shm_name, width=self.width, height=self.height, channels=self.channels)
+        empty = torch.empty((0, self.channels, self.height, self.width), dtype=torch.uint8)
+        self.assertEqual(writer.write_tensor(empty), 0)
+        writer.close()
+
     def test_read_zero_or_negative_frames_raises(self):
         reader = ShmReader(self.shm_name, width=self.width, height=self.height, channels=self.channels)
         with self.assertRaises(ValueError):
