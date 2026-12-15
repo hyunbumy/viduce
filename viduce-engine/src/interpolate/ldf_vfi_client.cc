@@ -372,7 +372,11 @@ LdfVfiClient::SendPendingChunk(size_t num_frames, bool is_last_chunk) {
         "Daemon returned mismatched chunk_index: expected %u, got %u",
         chunk_index_, response.chunk_index()));
   }
-  if (response.num_output_frames() <= 0) {
+  // Non-last chunks may legally return 0 frames while a stateful daemon buffers
+  // lookahead frames for its next temporal window; negative counts and empty
+  // final chunks are always invalid.
+  if (response.num_output_frames() < 0 ||
+      (is_last_chunk && response.num_output_frames() == 0)) {
     return absl::InternalError(
         absl::StrFormat("Daemon returned non-positive num_output_frames: %d",
                         response.num_output_frames()));
