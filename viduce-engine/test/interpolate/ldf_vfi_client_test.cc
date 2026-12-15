@@ -598,5 +598,42 @@ TEST_F(LdfVfiClientTest, PropagatesGrpcErrorsAndValidatesInputsAndResponses) {
   EXPECT_EQ(service_.destroy_count_, 1);
 }
 
+TEST_F(LdfVfiClientTest, AllowsZeroOutputFramesOnNonLastBufferingChunk) {
+  auto client = LdfVfiClient::Create(
+      channel_, {.width = 8, .height = 6, .temporal_scale_factor = 2},
+      LdfVfiClientOptions{.chunk_size = 2});
+  ABSL_ASSERT_OK(client);
+
+  // Daemon buffers the first non-last chunk and emits 0 frames.
+  service_.override_num_output_frames_ = 0;
+
+  auto f0 = MakeSolidRgbFrame(8, 6, 10);
+  auto f1 = MakeSolidRgbFrame(8, 6, 20);
+  auto f2 = MakeSolidRgbFrame(8, 6, 30);
+  ABSL_ASSERT_OK(f0);
+  ABSL_ASSERT_OK(f1);
+  ABSL_ASSERT_OK(f2);
+
+  ASSERT_THAT((*client)->PushFrame(std::move(*f0)), IsOk());
+  ASSERT_THAT((*client)->PushFrame(std::move(*f1)), IsOk());
+
+  // Third frame triggers RPC 0 (2 frames, is_last_chunk=false).
+  auto out0 = (*client)->PushFrame(std::move(*f2));
+  ABSL_ASSERT_OK(out0);
+  EXPECT_TRUE(out0->empty());
+  EXPECT_EQ(service_.interpolate_count_, 1);
+  EXPECT_EQ(service_.last_chunk_req_.chunk_index(), 0);
+  EXPECT_FALSE(service_.last_chunk_req_.is_last_chunk());
+
+  // Final chunk emits normally with chunk_index = 1.
+  service_.override_num_output_frames_.reset();
+  auto out1 = (*client)->Flush();
+  ABSL_ASSERT_OK(out1);
+  EXPECT_EQ(out1->size(), 2);
+  EXPECT_EQ(service_.interpolate_count_, 2);
+  EXPECT_EQ(service_.last_chunk_req_.chunk_index(), 1);
+  EXPECT_TRUE(service_.last_chunk_req_.is_last_chunk());
+}
+
 }  // namespace
 }  // namespace viduce::engine::interpolate
