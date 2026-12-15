@@ -2,8 +2,15 @@ include(GoogleTest)
 
 file(COPY data DESTINATION ${CMAKE_CURRENT_BINARY_DIR})
 
-add_compile_options(-fsanitize=address)
-add_link_options(-fsanitize=address)
+if (VIDUCE_SANITIZER STREQUAL "address")
+    add_compile_options(-fsanitize=address)
+    add_link_options(-fsanitize=address)
+endif()
+
+# Builds the tests labelled `tsan`: the ones that exercise concurrency and also
+# run under ThreadSanitizer (see VIDUCE_SANITIZER). To add a test, add it as a
+# dependency here and give its discovered tests the `tsan` label.
+add_custom_target(tsan_tests)
 
 add_executable(frame_test frame_test.cc)
 target_link_libraries(frame_test
@@ -30,6 +37,21 @@ target_link_libraries(frame_writer_test
 )
 target_link_libraries(frame_writer_test PRIVATE frame frame_writer)
 gtest_discover_tests(frame_writer_test)
+
+add_executable(frame_queue_test frame_queue_test.cc)
+target_link_libraries(frame_queue_test
+    PRIVATE
+    absl::status
+    absl::status_matchers
+    absl::statusor
+    gmock
+    gtest_main
+)
+target_link_libraries(frame_queue_test PRIVATE frame frame_queue)
+# A Pop that is never woken hangs rather than fails; the timeout turns that
+# into a test failure.
+gtest_discover_tests(frame_queue_test PROPERTIES TIMEOUT 10 LABELS tsan)
+add_dependencies(tsan_tests frame_queue_test)
 
 add_executable(frame_header_test frame_header_test.cc)
 target_link_libraries(frame_header_test PRIVATE gtest_main wire_ingest)

@@ -1,5 +1,6 @@
 **/target
 viduce-engine/build
+viduce-engine/build-tsan
 **/.venv
 .git
 *.code-workspace

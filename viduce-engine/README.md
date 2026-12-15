@@ -26,3 +26,13 @@ VIDUCE_UPSCALER_PATH=<path_to_model> ./build/src/demo <input_file_path> <output_
 cd build
 ctests
 ```
+
+### Running tests under ThreadSanitizer
+Tests that exercise concurrency are labelled `tsan`. Build them with TSan in a
+separate build directory and run only those:
+```
+cmake -B build-tsan -DVIDUCE_SANITIZER=thread
+cmake --build build-tsan --target tsan_tests -j 18
+cd build-tsan
+ctest -L tsan
+```

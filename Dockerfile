@@ -74,6 +74,18 @@ RUN cargo test
 RUN cargo build ${SERVICE_BUILD}
 RUN cp target/${SERVICE_PATH}/cmd /bin/viduce
 
+### ThreadSanitizer stage: runs the engine tests labelled `tsan`
+FROM base AS test-tsan
+WORKDIR /usr/src/viduce
+COPY . .
+
+WORKDIR viduce-engine
+RUN cmake -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DVIDUCE_SANITIZER=thread
+RUN cmake --build build-tsan --target tsan_tests -j8
+
+WORKDIR build-tsan
+RUN ctest -L tsan -VV
+
 ### Execution stage
 ## Image for deployment
 FROM docker.io/debian:bookworm-slim

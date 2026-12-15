@@ -27,6 +27,7 @@ if [ "${1:-}" = "agent" ]; then
     # skips restoring owners; the copy is owned by container root instead.
     # node_modules is excluded; the image's copy from its build is used instead.
     tar --exclude='./viduce-engine/build' \
+        --exclude='./viduce-engine/build-tsan' \
         --exclude='./target' \
         --exclude='*/.venv' \
         --exclude='*/node_modules' \

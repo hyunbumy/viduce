@@ -33,3 +33,28 @@ jobs:
         build-args: |
           BUILD_TYPE=debug
         target: build
+
+  tsan:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        lfs: true
+
+    - name: Setup Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Lower mmap_rnd_bits for Clang 14 TSan compatibility
+      run: sudo sysctl -w vm.mmap_rnd_bits=28
+
+    - name: Run TSan tests
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        outputs: type=cacheonly
+        # Separate cache scope so this job and `ci` don't overwrite each
+        # other's cache.
+        cache-from: type=gha,scope=tsan
+        cache-to: type=gha,scope=tsan,mode=max
+        target: test-tsan
