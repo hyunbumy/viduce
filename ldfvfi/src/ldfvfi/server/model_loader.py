@@ -1,7 +1,7 @@
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 import torch
 
 from ldfvfi.models.precond import (
@@ -9,7 +9,7 @@ from ldfvfi.models.precond import (
     Precond,
     Wan2_1SpatialTiledConditionEncoder3Dv2,
 )
-from ldfvfi.models.transformer_wan import WanTransformer3DModel
+from ldfvfi.models.transformer_wan import WanRotaryPosEmbed, WanTransformer3DModel
 
 logger = logging.getLogger(__name__)
 
@@ -37,30 +37,27 @@ def resolve_default_dtype(device: str) -> torch.dtype:
     return torch.bfloat16
 
 
-def _load_safetensors_state_dict(transformer_dir: Path) -> Dict[str, torch.Tensor]:
-    """Loads single-file or sharded safetensors weights without requiring accelerate."""
-    from safetensors.torch import load_file
-
+def _resolve_safetensors_files(transformer_dir: Path) -> List[Path]:
     single_file = transformer_dir / DIT_WEIGHTS_FILENAME
     if single_file.is_file():
-        return load_file(str(single_file))
+        return [single_file]
 
     index_file = transformer_dir / DIT_INDEX_FILENAME
     if index_file.is_file():
         with open(index_file, "r") as f:
             weight_map = json.load(f).get("weight_map", {})
-        shard_files = sorted(set(weight_map.values()))
-        if not shard_files:
+        shard_names = sorted(set(weight_map.values()))
+        if not shard_names:
             raise ValueError(f"Empty weight_map in shard index '{index_file}'")
-        merged: Dict[str, torch.Tensor] = {}
-        for shard_name in shard_files:
+        shard_paths: List[Path] = []
+        for shard_name in shard_names:
             shard_path = transformer_dir / shard_name
             if not shard_path.is_file():
                 raise FileNotFoundError(
                     f"Shard '{shard_path}' referenced by '{index_file}' not found"
                 )
-            merged.update(load_file(str(shard_path)))
-        return merged
+            shard_paths.append(shard_path)
+        return shard_paths
 
     raise FileNotFoundError(
         f"No DiT weights found in '{transformer_dir}' "
@@ -68,9 +65,29 @@ def _load_safetensors_state_dict(transformer_dir: Path) -> Dict[str, torch.Tenso
     )
 
 
+def _load_safetensors_state_dict(
+    transformer_dir: Path,
+    device: str,
+    dtype: torch.dtype,
+) -> Dict[str, torch.Tensor]:
+    """Streams safetensors weights one tensor at a time, casting to `dtype` before moving to `device`."""
+    from safetensors import safe_open
+
+    state_dict: Dict[str, torch.Tensor] = {}
+    for path in _resolve_safetensors_files(transformer_dir):
+        with safe_open(str(path), framework="pt", device="cpu") as f:
+            for key in f.keys():
+                # Cast on CPU before transferring so accelerators never allocate an fp32 staging copy.
+                tensor = f.get_tensor(key).to(dtype=dtype)
+                state_dict[key] = tensor.to(device=device)
+    return state_dict
+
+
 def _load_transformer(
     transformer_dir: Path,
     config_path: Optional[str],
+    device: str,
+    dtype: torch.dtype,
 ) -> WanTransformer3DModel:
     if not transformer_dir.is_dir():
         raise FileNotFoundError(f"Transformer directory not found: '{transformer_dir}'")
@@ -81,14 +98,29 @@ def _load_transformer(
     if not resolved_cfg.is_file():
         raise FileNotFoundError(f"DiT config file not found: '{resolved_cfg}'")
 
-    state_dict = _load_safetensors_state_dict(transformer_dir)
     logger.info("Loading WanTransformer3DModel from '%s' (config='%s')", transformer_dir, resolved_cfg)
     with open(resolved_cfg, "r") as f:
         config = json.load(f)
-    transformer = WanTransformer3DModel.from_config(config)
-    missing, unexpected = transformer.load_state_dict(state_dict, strict=False)
+
+    # Construct the module graph on the meta device (0 bytes allocated) and assign
+    # streamed weights by reference to avoid doubling RAM/VRAM during load.
+    with torch.device("meta"):
+        transformer = WanTransformer3DModel.from_config(config)
+
+    # Rebuild the non-checkpoint rotary position frequency table on CPU.
+    transformer.rope = WanRotaryPosEmbed(
+        transformer.config.attention_head_dim,
+        tuple(transformer.config.patch_size),
+        transformer.config.rope_max_seq_len,
+    )
+
+    state_dict = _load_safetensors_state_dict(transformer_dir, device=device, dtype=dtype)
+    missing, unexpected = transformer.load_state_dict(state_dict, strict=False, assign=True)
     if missing:
-        logger.warning("Missing %d keys when loading WanTransformer3DModel: %s", len(missing), missing[:5])
+        raise RuntimeError(
+            f"DiT checkpoint in '{transformer_dir}' is missing {len(missing)} required keys: "
+            f"{missing[:5]}"
+        )
     if unexpected:
         logger.warning(
             "Unexpected %d keys when loading WanTransformer3DModel: %s", len(unexpected), unexpected[:5]
@@ -128,7 +160,12 @@ def load_ldfvfi_model(
     if tile_kwargs is not None:
         resolved_tile_kwargs.update(tile_kwargs)
 
-    transformer = _load_transformer(model_root / TRANSFORMER_SUBDIR, config_path)
+    transformer = _load_transformer(
+        model_root / TRANSFORMER_SUBDIR,
+        config_path=config_path,
+        device=device,
+        dtype=resolved_dtype,
+    )
 
     vae = Wan2_1SpatialTiledConditionEncoder3Dv2(
         vae_path=str(resolved_vae_path),
@@ -149,5 +186,4 @@ def load_ldfvfi_model(
     )
     model.eval()
     model.requires_grad_(False)
-    model.to(device=device, dtype=resolved_dtype)
     return model
