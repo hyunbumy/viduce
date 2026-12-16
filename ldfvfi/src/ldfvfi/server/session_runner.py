@@ -83,18 +83,19 @@ class SkipConcatSession:
         Returns:
             Generated frames of shape [T_out, 3, H, W] uint8.
         """
-        if chunk_index == 0:
-            if is_last:
-                return self._interpolate_standalone(input_tensor)
+        with torch.no_grad():
+            if chunk_index == 0:
+                if is_last:
+                    return self._interpolate_standalone(input_tensor)
+                else:
+                    return self._interpolate_first(input_tensor)
             else:
-                return self._interpolate_first(input_tensor)
-        else:
-            if is_last:
-                return self._interpolate_last(input_tensor)
-            elif self.x0_skip is None:
-                return self._interpolate_skip(input_tensor)
-            else:
-                return self._interpolate_concat(input_tensor)
+                if is_last:
+                    return self._interpolate_last(input_tensor)
+                elif self.x0_skip is None:
+                    return self._interpolate_skip(input_tensor)
+                else:
+                    return self._interpolate_concat(input_tensor)
 
     def _prepare_lq_and_msk(
         self,
