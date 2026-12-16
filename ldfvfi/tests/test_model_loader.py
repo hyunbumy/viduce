@@ -80,6 +80,44 @@ def test_load_ldfvfi_model_missing_vae_raises(tmp_path):
         load_ldfvfi_model(str(tmp_path), device="cpu", vae_cfg=TINY_VAE_CFG)
 
 
+def test_load_ldfvfi_model_missing_dit_key_raises(tmp_path):
+    """Incomplete DiT checkpoints fail fast rather than leaving meta tensors behind."""
+    from safetensors.torch import save_file
+
+    dit = WanTransformer3DModel(**TINY_DIT_CFG).eval()
+    transformer_dir = tmp_path / "transformer"
+    transformer_dir.mkdir()
+    with open(transformer_dir / "config.json", "w") as f:
+        json.dump(dict(dit.config), f)
+
+    state = dict(dit.state_dict())
+    state.pop("scale_shift_table")
+    save_file(state, str(transformer_dir / "diffusion_pytorch_model.safetensors"))
+    _save_tiny_vae(tmp_path / "Wan2.1_VAE_cond_v2.pth")
+
+    with pytest.raises(RuntimeError, match="missing 1 required keys"):
+        load_ldfvfi_model(str(tmp_path), device="cpu", vae_cfg=TINY_VAE_CFG)
+
+
+def test_load_ldfvfi_model_meta_assign_casts_dtype_and_rebuilds_rope(tmp_path):
+    """Streams fp32 weights into a meta transformer as bfloat16 with non-meta RoPE freqs."""
+    _save_tiny_dit(tmp_path)
+    _save_tiny_vae(tmp_path / "Wan2.1_VAE_cond_v2.pth")
+
+    model = load_ldfvfi_model(
+        model_dir=str(tmp_path),
+        device="cpu",
+        dtype=torch.bfloat16,
+        vae_cfg=TINY_VAE_CFG,
+    )
+
+    for name, param in model.transformer.named_parameters():
+        assert param.device.type == "cpu", f"{name} remained on {param.device}"
+        assert param.dtype == torch.bfloat16, f"{name} had dtype {param.dtype}"
+        assert not param.requires_grad, f"{name} still requires_grad"
+    assert model.transformer.rope.freqs.device.type == "cpu"
+
+
 def test_load_ldfvfi_model_sharded_safetensors(tmp_path):
     """Verifies sharded diffusion_pytorch_model.safetensors.index.json loading without accelerate."""
     from safetensors.torch import save_file
