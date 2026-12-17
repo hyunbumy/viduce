@@ -1,63 +1,153 @@
 import json
-import os
+import logging
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 import torch
 
-from ldfvfi.models.msk_encoder import MaskEncoder
 from ldfvfi.models.precond import (
+    MaskSpatialTiledEncoder3D,
     Precond,
     Wan2_1SpatialTiledConditionEncoder3Dv2,
 )
 from ldfvfi.models.transformer_wan import WanTransformer3DModel
-from ldfvfi.models.vae2_1_cond_v2 import WanVAE as WanVAECondition_v2
+
+logger = logging.getLogger(__name__)
+
+TRANSFORMER_SUBDIR = "transformer"
+DIT_CONFIG_FILENAME = "config.json"
+DIT_WEIGHTS_FILENAME = "diffusion_pytorch_model.safetensors"
+DIT_INDEX_FILENAME = "diffusion_pytorch_model.safetensors.index.json"
+VAE_FILENAME = "Wan2.1_VAE_cond_v2.pth"
+
+DEFAULT_TILE_KWARGS: Dict[str, int] = {
+    "tile_sample_min_height": 128,
+    "tile_sample_min_width": 128,
+    "tile_sample_min_time": 20,
+    "tile_sample_stride_height": 96,
+    "tile_sample_stride_width": 96,
+    "spatial_compression_ratio": 8,
+    "temporal_compression_ratio": 4,
+}
+
+
+def resolve_default_dtype(device: str) -> torch.dtype:
+    """Returns float32 for CPU devices and bfloat16 for accelerators."""
+    if str(device).startswith("cpu"):
+        return torch.float32
+    return torch.bfloat16
+
+
+def _load_safetensors_state_dict(transformer_dir: Path) -> Dict[str, torch.Tensor]:
+    """Loads single-file or sharded safetensors weights without requiring accelerate."""
+    from safetensors.torch import load_file
+
+    single_file = transformer_dir / DIT_WEIGHTS_FILENAME
+    if single_file.is_file():
+        return load_file(str(single_file))
+
+    index_file = transformer_dir / DIT_INDEX_FILENAME
+    if index_file.is_file():
+        with open(index_file, "r") as f:
+            weight_map = json.load(f).get("weight_map", {})
+        shard_files = sorted(set(weight_map.values()))
+        if not shard_files:
+            raise ValueError(f"Empty weight_map in shard index '{index_file}'")
+        merged: Dict[str, torch.Tensor] = {}
+        for shard_name in shard_files:
+            shard_path = transformer_dir / shard_name
+            if not shard_path.is_file():
+                raise FileNotFoundError(
+                    f"Shard '{shard_path}' referenced by '{index_file}' not found"
+                )
+            merged.update(load_file(str(shard_path)))
+        return merged
+
+    raise FileNotFoundError(
+        f"No DiT weights found in '{transformer_dir}' "
+        f"(expected '{DIT_WEIGHTS_FILENAME}' or '{DIT_INDEX_FILENAME}')"
+    )
+
+
+def _load_transformer(
+    transformer_dir: Path,
+    config_path: Optional[str],
+) -> WanTransformer3DModel:
+    if not transformer_dir.is_dir():
+        raise FileNotFoundError(f"Transformer directory not found: '{transformer_dir}'")
+
+    resolved_cfg = (
+        Path(config_path) if config_path is not None else transformer_dir / DIT_CONFIG_FILENAME
+    )
+    if not resolved_cfg.is_file():
+        raise FileNotFoundError(f"DiT config file not found: '{resolved_cfg}'")
+
+    state_dict = _load_safetensors_state_dict(transformer_dir)
+    logger.info("Loading WanTransformer3DModel from '%s' (config='%s')", transformer_dir, resolved_cfg)
+    with open(resolved_cfg, "r") as f:
+        config = json.load(f)
+    transformer = WanTransformer3DModel.from_config(config)
+    missing, unexpected = transformer.load_state_dict(state_dict, strict=False)
+    if missing:
+        logger.warning("Missing %d keys when loading WanTransformer3DModel: %s", len(missing), missing[:5])
+    if unexpected:
+        logger.warning(
+            "Unexpected %d keys when loading WanTransformer3DModel: %s", len(unexpected), unexpected[:5]
+        )
+    return transformer
 
 
 def load_ldfvfi_model(
     model_dir: str,
     config_path: Optional[str] = None,
     device: str = "cuda",
-    dtype: torch.dtype = torch.bfloat16,
+    dtype: Optional[torch.dtype] = None,
+    vae_path: Optional[str] = None,
+    vae_batch_size: int = 2,
+    vae_cfg: Optional[Dict[str, Any]] = None,
+    tile_kwargs: Optional[Dict[str, int]] = None,
 ) -> Precond:
-    """Instantiates and loads weights for LDF-VFI preconditioned model."""
-    if config_path is None:
-        # Resolve ldfvfi/config/wan1_3B.json
-        cur_file = Path(__file__).resolve()
-        # ldfvfi/src/ldfvfi/server/model_loader.py -> parents[3] is ldfvfi/
-        candidate = cur_file.parents[3] / "config" / "wan1_3B.json"
-        if candidate.exists():
-            config_path = str(candidate)
-        else:
-            config_path = "config/wan1_3B.json"
+    """Instantiates and loads weights for the LDF-VFI Precond model.
 
-    with open(config_path, "r") as f:
-        config = json.load(f)
+    Expects the official HuggingFace (`onecat-ai/LDF-VFI`) directory layout:
+        <model_dir>/
+            transformer/
+                config.json
+                diffusion_pytorch_model.safetensors (or .safetensors.index.json)
+            Wan2.1_VAE_cond_v2.pth
+    """
+    model_root = Path(model_dir)
+    if not model_root.is_dir():
+        raise FileNotFoundError(f"Model directory does not exist: '{model_root}'")
 
-    transformer = WanTransformer3DModel.from_config(config)
+    resolved_vae_path = Path(vae_path) if vae_path is not None else model_root / VAE_FILENAME
+    if not resolved_vae_path.is_file():
+        raise FileNotFoundError(f"Conditional VAE checkpoint not found: '{resolved_vae_path}'")
 
-    # Check for weights file in model_dir
-    dit_weights = os.path.join(model_dir, "diffusion_pytorch_model.safetensors")
-    if not os.path.exists(dit_weights):
-        dit_weights = os.path.join(model_dir, "diffusion_pytorch_model.bin")
-    if os.path.exists(dit_weights):
-        if dit_weights.endswith(".safetensors"):
-            from safetensors.torch import load_file
-            state_dict = load_file(dit_weights)
-        else:
-            state_dict = torch.load(dit_weights, map_location="cpu")
-        transformer.load_state_dict(state_dict, strict=False)
+    resolved_dtype = resolve_default_dtype(device) if dtype is None else dtype
+    resolved_tile_kwargs = dict(DEFAULT_TILE_KWARGS)
+    if tile_kwargs is not None:
+        resolved_tile_kwargs.update(tile_kwargs)
 
-    vae = WanVAECondition_v2()
-    lq_encoder = Wan2_1SpatialTiledConditionEncoder3Dv2(vae)
-    msk_encoder = MaskEncoder()
+    transformer = _load_transformer(model_root / TRANSFORMER_SUBDIR, config_path)
+
+    vae = Wan2_1SpatialTiledConditionEncoder3Dv2(
+        vae_path=str(resolved_vae_path),
+        batch_size=vae_batch_size,
+        dtype=resolved_dtype,
+        vae_cfg=vae_cfg,
+        **resolved_tile_kwargs,
+    )
+    vae.init(device)
+
+    msk_encoder = MaskSpatialTiledEncoder3D(**resolved_tile_kwargs)
 
     model = Precond(
         transformer=transformer,
         vae=vae,
-        lq_encoder=lq_encoder,
+        lq_encoder=vae,
         msk_encoder=msk_encoder,
     )
     model.eval()
     model.requires_grad_(False)
-    model.to(device=device, dtype=dtype)
+    model.to(device=device, dtype=resolved_dtype)
     return model
