@@ -53,7 +53,9 @@ class VfiSession:
         self.pixel_format = media_metadata.pixel_format
         self.temporal_sf = params.temporal_scale_factor if params.temporal_scale_factor > 0 else 4
         self.max_input_frames = max_input_frames
-        self.max_output_frames = max_input_frames * self.temporal_sf
+        # Reserve extra headroom for lookahead frames buffered by SkipConcatSession
+        # (up to one 60-frame model window) that may flush alongside the final chunk.
+        self.max_output_frames = max_input_frames * self.temporal_sf + 60
 
         self.input_shm_name = f"/viduce_{session_id}_in"
         self.output_shm_name = f"/viduce_{session_id}_out"

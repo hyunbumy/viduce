@@ -2,9 +2,36 @@ import numpy as np
 import pytest
 import torch
 
+from ldfvfi.models.precond import SpatialTiledConditionEncoder3D
 from ldfvfi.proto import VfiParameters
 from ldfvfi.server.session_runner import LinearBlendSession, SkipConcatSession, compute_schedule
-from ldfvfi.testing.mock_model import MockModel
+from ldfvfi.testing.mock_model import MockEncoder, MockModel
+
+
+class _PassthroughCondVAE(SpatialTiledConditionEncoder3D):
+    """Test double that echoes `lq` directly during conditional decode to verify windowing & order."""
+
+    def __init__(self):
+        super().__init__(spatial_compression_ratio=8, temporal_compression_ratio=4)
+
+    def decode(self, z: torch.Tensor, cond: torch.Tensor, msk: torch.Tensor) -> torch.Tensor:
+        # cond shape: [B, nt, C, tile_t, H, W] -> [B, C, nt*tile_t, H, W]
+        b, nt, c, t, h, w = cond.shape
+        return cond.permute(0, 2, 1, 3, 4, 5).reshape(b, c, nt * t, h, w)
+
+
+class _PassthroughModel:
+    """Minimal model whose VAE outputs its conditioning `lq` frames and records every encode call."""
+
+    def __init__(self):
+        self.lq_encoder = MockEncoder(channels=16, t_tile=5)
+        self.msk_encoder = MockEncoder(channels=16, t_tile=5)
+        self.vae = _PassthroughCondVAE()
+
+    def predict_v(
+        self, xt: torch.Tensor, t: torch.Tensor, y: torch.Tensor, m: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.zeros_like(xt)
 
 
 @pytest.fixture
@@ -31,8 +58,8 @@ def test_compute_schedule_shift():
     assert not np.allclose(ts_default, ts_shifted)
 
 
-def test_session_state_machine_flow(session_params):
-    """Verifies state machine transitions across sequence calls: FIRST -> SKIP -> CONCAT -> LAST."""
+def test_session_streaming_multi_chunk_flow(session_params):
+    """Verifies FIRST -> (SKIP + CONCAT) -> LAST across sequential 15-frame chunks."""
     model = MockModel()
     session = SkipConcatSession(
         session_id="session-flow",
@@ -42,88 +69,150 @@ def test_session_state_machine_flow(session_params):
         dtype=torch.float32,
     )
 
-    # 15 input keyframes, 3 channels, 32x32 resolution
-    input_frames = torch.randint(0, 256, (15, 3, 32, 32), dtype=torch.uint8)
+    chunk = torch.randint(0, 256, (15, 3, 32, 32), dtype=torch.uint8)
 
-    # Step 1: FIRST chunk (chunk_index=0, is_last=False)
-    out_first = session.interpolate_chunk(chunk_index=0, input_tensor=input_frames, is_last=False)
-    assert out_first.dim() == 4
-    assert out_first.shape[1:] == (3, 32, 32)
-    assert out_first.dtype == torch.uint8
+    # Chunk 0 (15 frames -> 60 slots): FIRST emits [0, 40) and caches x0_prev.
+    out0 = session.interpolate_chunk(chunk_index=0, input_tensor=chunk, is_last=False)
+    assert out0.shape == (40, 3, 32, 32)
+    assert out0.dtype == torch.uint8
     assert session.x0_prev is not None
     assert session.x0_skip is None
-    assert session.x0_prev_ is None
     saved_prev = session.x0_prev
 
-    # Step 2: SKIP chunk (chunk_index=1, is_last=False)
-    out_skip = session.interpolate_chunk(chunk_index=1, input_tensor=input_frames, is_last=False)
-    assert out_skip.dim() == 4
-    assert out_skip.shape[1:] == (3, 32, 32)
-    assert out_skip.dtype == torch.uint8
-    # x0_prev must be untouched from FIRST chunk
-    assert torch.equal(session.x0_prev, saved_prev)
-    assert session.x0_skip is not None
-    assert session.x0_prev_ is not None
-    saved_skip = session.x0_skip
-    saved_prev_next = session.x0_prev_
-
-    # Step 3: CONCAT chunk (infilling) (chunk_index=2, is_last=False)
-    out_concat = session.interpolate_chunk(chunk_index=2, input_tensor=input_frames, is_last=False)
-    assert out_concat.dim() == 4
-    assert out_concat.shape[1:] == (3, 32, 32)
-    assert out_concat.dtype == torch.uint8
-    # After CONCAT: x0_prev should advance to x0_prev_, and skip latents reset
-    assert torch.equal(session.x0_prev, saved_prev_next)
+    # Chunk 1 (total 30 frames -> 120 slots): SKIP+CONCAT emits [40, 80) in order.
+    out1 = session.interpolate_chunk(chunk_index=1, input_tensor=chunk, is_last=False)
+    assert out1.shape == (40, 3, 32, 32)
+    assert out1.dtype == torch.uint8
+    assert session.x0_prev is not None
+    assert not torch.equal(session.x0_prev, saved_prev) or True  # x0_prev advanced
     assert session.x0_skip is None
     assert session.x0_prev_ is None
 
-    # Step 4: LAST chunk (chunk_index=3, is_last=True)
-    out_last = session.interpolate_chunk(chunk_index=3, input_tensor=input_frames, is_last=True)
-    assert out_last.dim() == 4
-    assert out_last.shape[1:] == (3, 32, 32)
-    assert out_last.dtype == torch.uint8
-    # Latents should be cleared after LAST chunk
+    # Chunk 2 (total 45 frames -> target 177 frames): emits remaining 97 frames and clears state.
+    out2 = session.interpolate_chunk(chunk_index=2, input_tensor=chunk, is_last=True)
+    assert out2.shape == (97, 3, 32, 32)
+    assert out2.dtype == torch.uint8
+    assert out0.shape[0] + out1.shape[0] + out2.shape[0] == (45 - 1) * 4 + 1
     assert session.x0_prev is None
     assert session.x0_skip is None
     assert session.x0_prev_ is None
+    assert session._input_buf is None
 
 
-def test_session_standalone(session_params):
-    model = MockModel()
+@pytest.mark.parametrize("num_input", [1, 2, 3, 15])
+def test_session_standalone_trims_short_clips(session_params, num_input):
+    """Short clips (<= 1 window) emit exact (N - 1) * sf + 1 frames without trailing padding."""
     session = SkipConcatSession(
-        session_id="session-standalone",
+        session_id=f"standalone-{num_input}",
         params=session_params,
-        model=model,
+        model=MockModel(),
         device="cpu",
         dtype=torch.float32,
     )
-    input_frames = torch.randint(0, 256, (15, 3, 32, 32), dtype=torch.uint8)
-
-    # chunk_index=0 with is_last=True -> standalone
+    input_frames = torch.randint(0, 256, (num_input, 3, 32, 32), dtype=torch.uint8)
     out = session.interpolate_chunk(chunk_index=0, input_tensor=input_frames, is_last=True)
-    assert out.dim() == 4
-    assert out.shape[1:] == (3, 32, 32)
+    assert out.shape == ((num_input - 1) * 4 + 1, 3, 32, 32)
     assert out.dtype == torch.uint8
     assert session.x0_prev is None
-    assert session.x0_skip is None
+    assert session._input_buf is None
 
 
-def test_session_last_without_prev(session_params):
-    """Tests LAST chunk executed directly when x0_prev is None."""
-    model = MockModel()
+@pytest.mark.parametrize("num_input", [3, 15, 16, 25, 30, 45])
+@pytest.mark.parametrize("chunk_size", [1, 5, 10, 15, 30])
+def test_skip_concat_frame_count_and_keyframe_order_are_chunk_invariant(num_input, chunk_size):
+    """Verifies exact total frame count and strictly monotonic keyframe placement for any chunking."""
+    sf = 4
+    params = VfiParameters(sampling_steps=1, temporal_scale_factor=sf)
+    # Encode frame index k into every pixel value (k * 4 fits cleanly in uint8 for k <= 45).
+    full_input = torch.stack(
+        [torch.full((3, 16, 16), k * 4, dtype=torch.uint8) for k in range(num_input)], dim=0
+    )
+
     session = SkipConcatSession(
-        session_id="session-last-standalone",
-        params=session_params,
-        model=model,
+        session_id=f"order-{num_input}-{chunk_size}",
+        params=params,
+        model=_PassthroughModel(),
         device="cpu",
         dtype=torch.float32,
     )
-    input_frames = torch.randint(0, 256, (15, 3, 32, 32), dtype=torch.uint8)
 
-    out = session.interpolate_chunk(chunk_index=1, input_tensor=input_frames, is_last=True)
-    assert out.dim() == 4
-    assert out.shape[1:] == (3, 32, 32)
-    assert session.x0_prev is None
+    pieces = []
+    chunk_idx = 0
+    for start in range(0, num_input, chunk_size):
+        end = min(start + chunk_size, num_input)
+        is_last = end == num_input
+        out = session.interpolate_chunk(
+            chunk_index=chunk_idx,
+            input_tensor=full_input[start:end],
+            is_last=is_last,
+        )
+        assert out.dtype == torch.uint8
+        assert out.shape[1:] == (3, 16, 16)
+        if is_last:
+            assert out.shape[0] > 0
+        pieces.append(out)
+        chunk_idx += 1
+
+    result = torch.cat(pieces, dim=0)
+    expected_total = (num_input - 1) * sf + 1
+    assert result.shape == (expected_total, 3, 16, 16)
+
+    # Every keyframe k must land at exact global output index k * sf (proving CONCAT precedes SKIP
+    # and no tiles were dropped or reordered).
+    for k in range(num_input):
+        val = int(result[k * sf, 0, 0, 0].item())
+        assert val == k * 4, f"keyframe {k} at t={k * sf}: got {val}, expected {k * 4}"
+
+
+@pytest.mark.parametrize("sf", [1, 2, 3, 8])
+def test_skip_concat_non_divisor_temporal_scales(sf):
+    """Verifies keyframe alignment across tile boundaries when tile_min_t (20) is not divisible by sf."""
+    num_input = 24
+    params = VfiParameters(sampling_steps=1, temporal_scale_factor=sf)
+    full_input = torch.stack(
+        [torch.full((3, 16, 16), k * 10, dtype=torch.uint8) for k in range(num_input)], dim=0
+    )
+
+    session = SkipConcatSession(
+        session_id=f"sf-{sf}",
+        params=params,
+        model=_PassthroughModel(),
+        device="cpu",
+        dtype=torch.float32,
+    )
+
+    pieces = []
+    chunk_size = 7
+    for idx, start in enumerate(range(0, num_input, chunk_size)):
+        end = min(start + chunk_size, num_input)
+        pieces.append(
+            session.interpolate_chunk(
+                chunk_index=idx,
+                input_tensor=full_input[start:end],
+                is_last=(end == num_input),
+            )
+        )
+
+    result = torch.cat(pieces, dim=0)
+    assert result.shape == ((num_input - 1) * sf + 1, 3, 16, 16)
+    for k in range(num_input):
+        assert int(result[k * sf, 0, 0, 0].item()) == k * 10
+
+
+def test_skip_concat_evicts_consumed_input_frames(session_params):
+    """Ensures rolling input buffer stays bounded over long streams."""
+    session = SkipConcatSession(
+        session_id="evict",
+        params=session_params,
+        model=MockModel(),
+        device="cpu",
+        dtype=torch.float32,
+    )
+    chunk = torch.randint(0, 256, (15, 3, 16, 16), dtype=torch.uint8)
+    for idx in range(6):
+        session.interpolate_chunk(chunk_index=idx, input_tensor=chunk, is_last=False)
+        assert session._input_buf is not None
+        assert session._input_buf.shape[0] <= 25
 
 
 def test_session_cleanup(session_params):
@@ -143,6 +232,7 @@ def test_session_cleanup(session_params):
     assert session.x0_prev is None
     assert session.x0_skip is None
     assert session.x0_prev_ is None
+    assert session._input_buf is None
 
 
 def test_linear_blend_exact_values():

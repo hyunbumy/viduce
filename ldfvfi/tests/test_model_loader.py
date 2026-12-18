@@ -154,12 +154,12 @@ def test_load_ldfvfi_model_and_standalone_inference(tmp_path):
     input_frames = torch.randint(0, 256, (15, 3, 64, 64), dtype=torch.uint8)
     out = session.interpolate_chunk(chunk_index=0, input_tensor=input_frames, is_last=True)
 
-    assert out.shape == (60, 3, 64, 64)
+    assert out.shape == ((15 - 1) * 4 + 1, 3, 64, 64)
     assert out.dtype == torch.uint8
 
 
 def test_load_ldfvfi_model_with_explicit_vae_and_skip_concat_flow(tmp_path):
-    """Loads a tiny real model with explicit vae_path and runs FIRST->SKIP->CONCAT->LAST."""
+    """Loads a tiny real model with explicit vae_path and runs FIRST -> (SKIP+CONCAT) -> LAST."""
     _save_tiny_dit(tmp_path)
     custom_vae_path = tmp_path / "custom_subdir" / "vae_weights.pth"
     custom_vae_path.parent.mkdir(parents=True)
@@ -179,22 +179,15 @@ def test_load_ldfvfi_model_with_explicit_vae_and_skip_concat_flow(tmp_path):
         device="cpu",
         dtype=torch.float32,
     )
-    input_frames = torch.randint(0, 256, (15, 3, 64, 64), dtype=torch.uint8)
+    chunk0 = torch.randint(0, 256, (15, 3, 64, 64), dtype=torch.uint8)
+    chunk1 = torch.randint(0, 256, (15, 3, 64, 64), dtype=torch.uint8)
 
-    out_first = session.interpolate_chunk(chunk_index=0, input_tensor=input_frames, is_last=False)
-    assert out_first.shape == (40, 3, 64, 64)
-    assert out_first.dtype == torch.uint8
+    out0 = session.interpolate_chunk(chunk_index=0, input_tensor=chunk0, is_last=False)
+    assert out0.shape == (40, 3, 64, 64)
+    assert out0.dtype == torch.uint8
     assert session.x0_prev is not None
 
-    out_skip = session.interpolate_chunk(chunk_index=1, input_tensor=input_frames, is_last=False)
-    assert out_skip.shape == (20, 3, 64, 64)
-    assert session.x0_skip is not None
-    assert session.x0_prev_ is not None
-
-    out_concat = session.interpolate_chunk(chunk_index=2, input_tensor=input_frames, is_last=False)
-    assert out_concat.shape == (20, 3, 64, 64)
-    assert session.x0_skip is None
-
-    out_last = session.interpolate_chunk(chunk_index=3, input_tensor=input_frames, is_last=True)
-    assert out_last.shape == (40, 3, 64, 64)
+    out1 = session.interpolate_chunk(chunk_index=1, input_tensor=chunk1, is_last=True)
+    assert out1.shape == (77, 3, 64, 64)
+    assert out0.shape[0] + out1.shape[0] == (30 - 1) * 4 + 1
     assert session.x0_prev is None

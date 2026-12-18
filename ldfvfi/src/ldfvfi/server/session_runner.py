@@ -1,11 +1,10 @@
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 from einops import rearrange, repeat
 import numpy as np
 import torch
 import torch.nn.functional as F
 
 from ldfvfi.models.precond import Precond, SpatialTiledConditionEncoder3D, SpatialTiledEncoder3D
-from ldfvfi.ops.temporal import upsample_temporal
 from ldfvfi.proto import VfiParameters
 
 
@@ -35,7 +34,17 @@ def compute_schedule(num_steps: int, t_shift: float = 1.0) -> np.ndarray:
 
 
 class SkipConcatSession:
-    """Stateful diffusion forcing session preserving boundary latents across chunk RPCs."""
+    """Stateful LDF-VFI diffusion-forcing runner for sequential streaming chunks.
+
+    Accepts arbitrary non-overlapping sequential input chunks and internally
+    maintains a rolling input frame buffer so LDF-VFI's 60-frame Skip-Concat
+    windows (`FIRST -> (SKIP + CONCAT)* -> LAST`, or `STANDALONE` for short
+    clips) operate on exact overlapping temporal windows and always emit output
+    frames in strictly monotonic temporal order.
+
+    For an N-frame input stream at scale factor `sf`, emits exactly
+    `(N - 1) * sf + 1` frames spanning F_0..F_{N-1}, matching LinearBlendSession.
+    """
 
     def __init__(
         self,
@@ -59,13 +68,25 @@ class SkipConcatSession:
         self.train_num_frames = getattr(params, "train_num_frames", 60) or 60
         self.tile_min_t = getattr(params, "tile_min_t", 20) or 20
         self.nT_cond = 1
+        self.nT = self.train_num_frames // self.tile_min_t
+        if self.train_num_frames % self.tile_min_t != 0 or self.nT < 3:
+            raise ValueError(
+                f"train_num_frames ({self.train_num_frames}) must be an integer multiple "
+                f">= 3x of tile_min_t ({self.tile_min_t})"
+            )
 
         self.ts = compute_schedule(self.num_steps, self.t_shift)
 
-        # Boundary latent state maintained across calls in VRAM
+        # Boundary latent state maintained across calls on `self.device`
         self.x0_prev: Optional[torch.Tensor] = None
         self.x0_skip: Optional[torch.Tensor] = None
         self.x0_prev_: Optional[torch.Tensor] = None
+
+        # Rolling CPU uint8 input buffer and global output timeline cursor
+        self._input_buf: Optional[torch.Tensor] = None
+        self._buf_start_idx: int = 0
+        self._total_input_frames: int = 0
+        self._emitted_t: int = 0
 
     def interpolate_chunk(
         self,
@@ -73,43 +94,128 @@ class SkipConcatSession:
         input_tensor: torch.Tensor,
         is_last: bool = False,
     ) -> torch.Tensor:
-        """Interpolates intermediate motion frames for a chunk staged in memory.
+        """Interpolates intermediate motion frames for a sequential chunk.
 
         Args:
             chunk_index: Monotonically increasing sequence index.
-            input_tensor: Input frames of shape [T_in, 3, H, W] uint8.
+            input_tensor: Input frames of shape [T_in, C, H, W] uint8.
             is_last: Whether this is the final video chunk.
 
         Returns:
-            Generated frames of shape [T_out, 3, H, W] uint8.
+            Generated frames of shape [T_out, C, H, W] uint8 in temporal order.
+            May have T_out == 0 on non-last chunks while buffering enough frames
+            for the next Skip-Concat window.
         """
-        with torch.no_grad():
-            if chunk_index == 0:
-                if is_last:
-                    return self._interpolate_standalone(input_tensor)
-                else:
-                    return self._interpolate_first(input_tensor)
-            else:
-                if is_last:
-                    return self._interpolate_last(input_tensor)
-                elif self.x0_skip is None:
-                    return self._interpolate_skip(input_tensor)
-                else:
-                    return self._interpolate_concat(input_tensor)
+        if input_tensor.dim() != 4 or input_tensor.shape[0] == 0:
+            raise ValueError(
+                f"Expected non-empty 4D tensor [T, C, H, W], got {tuple(input_tensor.shape)}"
+            )
 
-    def _prepare_lq_and_msk(
+        chunk_cpu = input_tensor.detach().cpu().clone()
+        if self._input_buf is None:
+            self._input_buf = chunk_cpu
+            self._buf_start_idx = 0
+        else:
+            self._input_buf = torch.cat([self._input_buf, chunk_cpu], dim=0)
+        self._total_input_frames += chunk_cpu.shape[0]
+
+        _, c, h, w = chunk_cpu.shape
+        available_t = (self._total_input_frames - 1) * self.temporal_sf + 1
+        received_slots = self._total_input_frames * self.temporal_sf
+        window_t = self.train_num_frames
+        cond_t = self.nT_cond * self.tile_min_t
+        first_emit_t = (self.nT - self.nT_cond) * self.tile_min_t
+        pair_emit_t = 2 * (self.nT - 2 * self.nT_cond) * self.tile_min_t
+
+        emitted_pieces: List[torch.Tensor] = []
+
+        with torch.no_grad():
+            # Short clip that fits inside a single model window: standalone pass.
+            if is_last and self._emitted_t == 0 and available_t <= window_t:
+                out = self._interpolate_standalone(start_t=0)[:available_t]
+                self._emitted_t = available_t
+                self._reset_stream_state()
+                return out
+
+            # Step 1: FIRST window once enough frames are buffered.
+            if (
+                self.x0_prev is None
+                and received_slots >= window_t
+                and available_t >= first_emit_t
+            ):
+                emitted_pieces.append(self._interpolate_first(start_t=0))
+                self._emitted_t = first_emit_t
+
+            # Step 2: Emit Skip-Concat pairs in exact temporal order while full
+            # lookahead windows are available.
+            while (
+                self.x0_prev is not None
+                and received_slots >= self._emitted_t + window_t
+                and available_t >= self._emitted_t + pair_emit_t
+            ):
+                skip_frames = self._interpolate_skip(start_t=self._emitted_t)
+                concat_frames = self._interpolate_concat(start_t=self._emitted_t - cond_t)
+                emitted_pieces.append(concat_frames)
+                emitted_pieces.append(skip_frames)
+                self._emitted_t += concat_frames.shape[0] + skip_frames.shape[0]
+
+            # Step 3: On final chunk, flush all remaining frames up to `available_t`.
+            if is_last:
+                while self._emitted_t < available_t:
+                    rem = available_t - self._emitted_t
+                    keep_for_next = rem > first_emit_t
+                    tail = self._interpolate_last(
+                        start_t=self._emitted_t - cond_t if self.x0_prev is not None else self._emitted_t,
+                        keep_prev=keep_for_next,
+                    )
+                    if rem < tail.shape[0]:
+                        tail = tail[:rem]
+                    emitted_pieces.append(tail)
+                    self._emitted_t += tail.shape[0]
+                self._reset_stream_state()
+            else:
+                self._evict_consumed_inputs()
+
+        if not emitted_pieces:
+            return torch.empty((0, c, h, w), dtype=torch.uint8)
+        if len(emitted_pieces) == 1:
+            return emitted_pieces[0]
+        return torch.cat(emitted_pieces, dim=0)
+
+    def _evict_consumed_inputs(self) -> None:
+        """Drops input frames no longer needed by any future Skip-Concat window."""
+        if self._input_buf is None or self._emitted_t == 0:
+            return
+        min_start_t = max(0, self._emitted_t - self.nT_cond * self.tile_min_t)
+        keep_from = min_start_t // self.temporal_sf
+        drop = min(max(0, keep_from - self._buf_start_idx), self._input_buf.shape[0] - 1)
+        if drop > 0:
+            self._input_buf = self._input_buf[drop:]
+            self._buf_start_idx += drop
+
+    def _build_window(
         self,
-        input_tensor: torch.Tensor,
+        start_t: int,
         num_frames: int,
     ) -> Tuple[torch.Tensor, torch.Tensor, int, int]:
-        """Upsamples and normalizes input frames and constructs conditioning mask."""
-        _, _, h, w = input_tensor.shape
-        t_out = len(input_tensor) * self.temporal_sf
-        msk = torch.zeros(t_out, dtype=torch.bool)
-        msk[:: self.temporal_sf] = True
+        """Builds normalized `(lq, msk)` for global output indices `[start_t, start_t + num_frames)`."""
+        assert self._input_buf is not None
+        buf_len, _, h, w = self._input_buf.shape
+        sf = self.temporal_sf
 
-        msk = F.pad(msk, (0, max(0, num_frames - len(msk))))[:num_frames]
-        lq = upsample_temporal(input_tensor, msk, mode="nearest")
+        positions = torch.arange(start_t, start_t + num_frames, dtype=torch.long)
+        keyframe_indices = torch.arange(
+            self._buf_start_idx, self._buf_start_idx + buf_len, dtype=torch.long
+        )
+        keyframe_positions = keyframe_indices * sf
+
+        distances = (positions.view(-1, 1) - keyframe_positions.view(1, -1)).abs()
+        nearest_local = distances.argmin(dim=1)
+        lq = self._input_buf[nearest_local]
+
+        is_keyframe = (positions % sf == 0) & (
+            (positions // sf) >= self._buf_start_idx
+        ) & ((positions // sf) < self._buf_start_idx + buf_len)
 
         lq = (
             rearrange(lq, "t c h w -> 1 c t h w")
@@ -117,7 +223,7 @@ class SkipConcatSession:
             .div(127.5)
             .sub(1.0)
         )
-        msk_tensor = repeat(msk, "t -> 1 1 t h w", h=lq.shape[-2], w=lq.shape[-1]).to(
+        msk_tensor = repeat(is_keyframe, "t -> 1 1 t h w", h=h, w=w).to(
             device=self.device, dtype=self.dtype
         )
         return lq, msk_tensor, h, w
@@ -139,9 +245,9 @@ class SkipConcatSession:
             xt = xt + vt * (self.ts[i + 1] - self.ts[i])
         return xt
 
-    def _interpolate_first(self, input_tensor: torch.Tensor) -> torch.Tensor:
-        nT = self.train_num_frames // self.tile_min_t
-        lq, msk, h, w = self._prepare_lq_and_msk(input_tensor, self.train_num_frames)
+    def _interpolate_first(self, start_t: int) -> torch.Tensor:
+        nT = self.nT
+        lq, msk, h, w = self._build_window(start_t, self.train_num_frames)
 
         y = self.model.lq_encoder.encode(lq, for_train=True)
         m = self.model.msk_encoder.encode(msk, for_train=True)
@@ -159,11 +265,11 @@ class SkipConcatSession:
         msk_sub = msk[:, :, : (nT - self.nT_cond) * self.tile_min_t]
 
         pred = vae_decode(self.model.vae, xt, lq=lq_sub, msk=msk_sub)[..., :h, :w]
-        return rearrange(pred, "1 c t h w -> t c h w").add(1.0).mul(127.5).clip(0, 255).byte()
+        return self._to_uint8_frames(pred)
 
-    def _interpolate_skip(self, input_tensor: torch.Tensor) -> torch.Tensor:
-        nT = self.train_num_frames // self.tile_min_t
-        lq, msk, h, w = self._prepare_lq_and_msk(input_tensor, self.train_num_frames)
+    def _interpolate_skip(self, start_t: int) -> torch.Tensor:
+        nT = self.nT
+        lq, msk, h, w = self._build_window(start_t, self.train_num_frames)
 
         y = self.model.lq_encoder.encode(lq, for_train=True)
         m = self.model.msk_encoder.encode(msk, for_train=True)
@@ -182,14 +288,14 @@ class SkipConcatSession:
         msk_sub = msk[:, :, self.nT_cond * self.tile_min_t : (nT - self.nT_cond) * self.tile_min_t]
 
         pred = vae_decode(self.model.vae, xt, lq=lq_sub, msk=msk_sub)[..., :h, :w]
-        return rearrange(pred, "1 c t h w -> t c h w").add(1.0).mul(127.5).clip(0, 255).byte()
+        return self._to_uint8_frames(pred)
 
-    def _interpolate_concat(self, input_tensor: torch.Tensor) -> torch.Tensor:
+    def _interpolate_concat(self, start_t: int) -> torch.Tensor:
         if self.x0_prev is None or self.x0_skip is None:
             raise RuntimeError("CHUNK_CONCAT called before x0_prev and x0_skip were cached")
 
-        nT = self.train_num_frames // self.tile_min_t
-        lq, msk, h, w = self._prepare_lq_and_msk(input_tensor, self.train_num_frames)
+        nT = self.nT
+        lq, msk, h, w = self._build_window(start_t, self.train_num_frames)
 
         y = self.model.lq_encoder.encode(lq, for_train=True)
         m = self.model.msk_encoder.encode(msk, for_train=True)
@@ -218,11 +324,11 @@ class SkipConcatSession:
         msk_sub = msk[:, :, self.nT_cond * self.tile_min_t : (nT - self.nT_cond) * self.tile_min_t]
 
         pred = vae_decode(self.model.vae, xt, lq=lq_sub, msk=msk_sub)[..., :h, :w]
-        return rearrange(pred, "1 c t h w -> t c h w").add(1.0).mul(127.5).clip(0, 255).byte()
+        return self._to_uint8_frames(pred)
 
-    def _interpolate_last(self, input_tensor: torch.Tensor) -> torch.Tensor:
-        nT = self.train_num_frames // self.tile_min_t
-        lq, msk, h, w = self._prepare_lq_and_msk(input_tensor, self.train_num_frames)
+    def _interpolate_last(self, start_t: int, keep_prev: bool = False) -> torch.Tensor:
+        nT = self.nT
+        lq, msk, h, w = self._build_window(start_t, self.train_num_frames)
 
         y = self.model.lq_encoder.encode(lq, for_train=True)
         m = self.model.msk_encoder.encode(msk, for_train=True)
@@ -249,16 +355,21 @@ class SkipConcatSession:
             lq_sub = lq
             msk_sub = msk
 
-        self.cleanup_latents()
+        if keep_prev:
+            self.x0_prev = xt[:, xt.shape[1] - self.nT_cond :]
+            self.x0_skip = None
+            self.x0_prev_ = None
+        else:
+            self.cleanup_latents()
 
         xt = rearrange(xt, "1 nt nh nw c t h w -> 1 nt c t (nh h) (nw w)")
 
         pred = vae_decode(self.model.vae, xt, lq=lq_sub, msk=msk_sub)[..., :h, :w]
-        return rearrange(pred, "1 c t h w -> t c h w").add(1.0).mul(127.5).clip(0, 255).byte()
+        return self._to_uint8_frames(pred)
 
-    def _interpolate_standalone(self, input_tensor: torch.Tensor) -> torch.Tensor:
+    def _interpolate_standalone(self, start_t: int) -> torch.Tensor:
         """Self-contained chunk without caching boundary latents."""
-        lq, msk, h, w = self._prepare_lq_and_msk(input_tensor, self.train_num_frames)
+        lq, msk, h, w = self._build_window(start_t, self.train_num_frames)
 
         y = self.model.lq_encoder.encode(lq, for_train=True)
         m = self.model.msk_encoder.encode(msk, for_train=True)
@@ -268,7 +379,25 @@ class SkipConcatSession:
 
         xt = rearrange(xt, "1 nt nh nw c t h w -> 1 nt c t (nh h) (nw w)")
         pred = vae_decode(self.model.vae, xt, lq=lq, msk=msk)[..., :h, :w]
-        return rearrange(pred, "1 c t h w -> t c h w").add(1.0).mul(127.5).clip(0, 255).byte()
+        return self._to_uint8_frames(pred)
+
+    @staticmethod
+    def _to_uint8_frames(pred: torch.Tensor) -> torch.Tensor:
+        return (
+            rearrange(pred, "1 c t h w -> t c h w")
+            .add(1.0)
+            .mul(127.5)
+            .round()
+            .clip(0, 255)
+            .byte()
+        )
+
+    def _reset_stream_state(self) -> None:
+        self.cleanup_latents()
+        self._input_buf = None
+        self._buf_start_idx = 0
+        self._total_input_frames = 0
+        self._emitted_t = 0
 
     def cleanup_latents(self) -> None:
         self.x0_prev = None
@@ -276,7 +405,7 @@ class SkipConcatSession:
         self.x0_prev_ = None
 
     def cleanup(self) -> None:
-        self.cleanup_latents()
+        self._reset_stream_state()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
