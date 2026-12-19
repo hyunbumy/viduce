@@ -24,12 +24,13 @@ target_include_directories(wire_ingest INTERFACE "${CMAKE_SOURCE_DIR}/../protoco
 
 add_library(session_ingest STATIC session_ingest.cc)
 target_include_directories(session_ingest PUBLIC ../include)
-target_link_libraries(session_ingest PUBLIC absl::status absl::statusor Boost::asio wire_ingest)
+target_link_libraries(session_ingest PUBLIC absl::status absl::statusor Boost::asio frame_queue wire_ingest)
 target_link_libraries(session_ingest PRIVATE absl::str_format spdlog::spdlog)
 
 add_library(engine_session STATIC engine_session.cpp)
 target_include_directories(engine_session PUBLIC ../include)
 target_link_libraries(engine_session PUBLIC absl::statusor session_ingest)
+target_link_libraries(engine_session PRIVATE spdlog::spdlog)
 
 add_executable(engine_server engine_server.cc)
 target_link_libraries(engine_server
