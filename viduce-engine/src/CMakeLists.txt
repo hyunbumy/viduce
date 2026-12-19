@@ -81,7 +81,7 @@ target_link_libraries(frame_writer PRIVATE frame util)
 
 add_library(frame_queue STATIC frame_queue.cc)
 target_include_directories(frame_queue PUBLIC ../include)
-target_link_libraries(frame_queue PUBLIC absl::status absl::statusor frame)
+target_link_libraries(frame_queue PUBLIC absl::status absl::statusor)
 
 add_subdirectory(interpolate)
 
