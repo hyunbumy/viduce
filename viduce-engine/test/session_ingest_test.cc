@@ -87,9 +87,9 @@ std::vector<std::unique_ptr<FrameFragment>> ExerciseIngest(
     DisconnectAndWaitForIngest(client);
   }
 
-  // Ingest has stopped, so nothing else pushes. Close the queue so the pops
+  // Ingest has stopped, so nothing else pushes. Mark the queue done so the pops
   // below return nullptr once it is drained instead of blocking.
-  EXPECT_THAT(queue->Close(), IsOk());
+  EXPECT_THAT(queue->MarkDone(), IsOk());
   std::vector<std::unique_ptr<FrameFragment>> fragments;
   while (true) {
     absl::StatusOr<std::unique_ptr<FrameFragment>> fragment = queue->Pop();

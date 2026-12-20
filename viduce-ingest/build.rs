@@ -12,6 +12,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // EngineService client stubs, generated from the repo-root protocol/proto/
     // tree shared with the C++ engine. Requires `protoc` on PATH.
     let proto_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../protocol/proto");
+    // tonic-prost-build doesn't emit rerun-if-changed for protos, so register the
+    // whole tree (including imports) to regenerate when any proto changes.
+    println!("cargo:rerun-if-changed={}", proto_root.display());
     let engine_service_proto = proto_root.join("engine/v1/engine_service.proto");
     tonic_prost_build::configure()
         .build_server(false)

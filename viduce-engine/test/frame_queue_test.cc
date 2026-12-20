@@ -131,20 +131,20 @@ TEST(FrameQueueTest, PopOnEmptyQueueBlocksUntilPush) {
   EXPECT_EQ(result->get(), pushed);
 }
 
-TEST(FrameQueueTest, CloseWakesBlockedPopWithNullptr) {
+TEST(FrameQueueTest, MarkDoneWakesBlockedPopWithNullptr) {
   std::unique_ptr<FrameQueue> queue = MakeQueue(1);
 
   std::future<absl::StatusOr<std::unique_ptr<FrameFragment>>> popped =
       std::async(std::launch::async, [&] { return queue->Pop(); });
   ASSERT_EQ(popped.wait_for(kBlockedTimeout), std::future_status::timeout);
 
-  ASSERT_THAT(queue->Close(), IsOk());
+  ASSERT_THAT(queue->MarkDone(), IsOk());
   absl::StatusOr<std::unique_ptr<FrameFragment>> fragment = popped.get();
   ASSERT_THAT(fragment, IsOk());
   EXPECT_THAT(*fragment, IsNull());
 }
 
-TEST(FrameQueueTest, PopDrainsQueuedFramesAfterClose) {
+TEST(FrameQueueTest, PopDrainsQueuedFramesAfterMarkDone) {
   std::unique_ptr<FrameQueue> queue = MakeQueue(2);
   auto first = std::make_unique<FrameFragment>();
   auto second = std::make_unique<FrameFragment>();
@@ -153,7 +153,7 @@ TEST(FrameQueueTest, PopDrainsQueuedFramesAfterClose) {
   ASSERT_THAT(queue->Push(std::move(first)), IsOk());
   ASSERT_THAT(queue->Push(std::move(second)), IsOk());
 
-  ASSERT_THAT(queue->Close(), IsOk());
+  ASSERT_THAT(queue->MarkDone(), IsOk());
 
   absl::StatusOr<std::unique_ptr<FrameFragment>> popped = queue->Pop();
   ASSERT_THAT(popped, IsOk());
@@ -164,6 +164,44 @@ TEST(FrameQueueTest, PopDrainsQueuedFramesAfterClose) {
   popped = queue->Pop();
   ASSERT_THAT(popped, IsOk());
   EXPECT_THAT(*popped, IsNull());
+}
+
+TEST(FrameQueueTest, PushAfterMarkDoneReturnsCancelled) {
+  std::unique_ptr<FrameQueue> queue = MakeQueue(1);
+  ASSERT_THAT(queue->MarkDone(), IsOk());
+
+  EXPECT_THAT(queue->Push(std::make_unique<FrameFragment>()),
+              StatusIs(absl::StatusCode::kCancelled));
+}
+
+TEST(FrameQueueTest, MarkDoneTwiceIsNoOp) {
+  std::unique_ptr<FrameQueue> queue = MakeQueue(1);
+  ASSERT_THAT(queue->MarkDone(), IsOk());
+
+  EXPECT_THAT(queue->MarkDone(), IsOk());
+  absl::StatusOr<std::unique_ptr<FrameFragment>> end = queue->Pop();
+  ASSERT_THAT(end, IsOk());
+  EXPECT_THAT(*end, IsNull());
+}
+
+TEST(FrameQueueTest, CloseWakesBlockedPopWithCancelled) {
+  std::unique_ptr<FrameQueue> queue = MakeQueue(1);
+
+  std::future<absl::StatusOr<std::unique_ptr<FrameFragment>>> popped =
+      std::async(std::launch::async, [&] { return queue->Pop(); });
+  ASSERT_EQ(popped.wait_for(kBlockedTimeout), std::future_status::timeout);
+
+  ASSERT_THAT(queue->Close(), IsOk());
+  EXPECT_THAT(popped.get(), StatusIs(absl::StatusCode::kCancelled));
+}
+
+TEST(FrameQueueTest, PopAfterCloseReturnsCancelledEvenWithQueuedFrames) {
+  std::unique_ptr<FrameQueue> queue = MakeQueue(1);
+  ASSERT_THAT(queue->Push(std::make_unique<FrameFragment>()), IsOk());
+
+  ASSERT_THAT(queue->Close(), IsOk());
+
+  EXPECT_THAT(queue->Pop(), StatusIs(absl::StatusCode::kCancelled));
 }
 
 TEST(FrameQueueTest, PushAfterCloseReturnsCancelled) {
@@ -179,9 +217,27 @@ TEST(FrameQueueTest, CloseTwiceIsNoOp) {
   ASSERT_THAT(queue->Close(), IsOk());
 
   EXPECT_THAT(queue->Close(), IsOk());
-  absl::StatusOr<std::unique_ptr<FrameFragment>> end = queue->Pop();
-  ASSERT_THAT(end, IsOk());
-  EXPECT_THAT(*end, IsNull());
+  EXPECT_THAT(queue->Pop(), StatusIs(absl::StatusCode::kCancelled));
+}
+
+TEST(FrameQueueTest, CloseAfterMarkDoneStopsDraining) {
+  std::unique_ptr<FrameQueue> queue = MakeQueue(1);
+  ASSERT_THAT(queue->Push(std::make_unique<FrameFragment>()), IsOk());
+  ASSERT_THAT(queue->MarkDone(), IsOk());
+
+  ASSERT_THAT(queue->Close(), IsOk());
+
+  EXPECT_THAT(queue->Pop(), StatusIs(absl::StatusCode::kCancelled));
+}
+
+TEST(FrameQueueTest, MarkDoneAfterCloseKeepsQueueClosed) {
+  std::unique_ptr<FrameQueue> queue = MakeQueue(1);
+  ASSERT_THAT(queue->Push(std::make_unique<FrameFragment>()), IsOk());
+  ASSERT_THAT(queue->Close(), IsOk());
+
+  ASSERT_THAT(queue->MarkDone(), IsOk());
+
+  EXPECT_THAT(queue->Pop(), StatusIs(absl::StatusCode::kCancelled));
 }
 
 // One producer and one consumer pass many frames through a small queue. The
@@ -205,7 +261,7 @@ TEST(FrameQueueTest, ProducerAndConsumerOnSeparateThreadsDeliverEveryFrame) {
       }
       EXPECT_THAT(status, IsOk());
     }
-    EXPECT_THAT(queue->Close(), IsOk());
+    EXPECT_THAT(queue->MarkDone(), IsOk());
   });
 
   std::vector<uint64_t> received;

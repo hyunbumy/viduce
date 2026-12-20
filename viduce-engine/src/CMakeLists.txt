@@ -15,6 +15,7 @@ target_link_libraries(engine_service_impl
     absl::status
     absl::statusor
     Boost::uuid
+    spdlog::spdlog
 )
 
 # Ingest -> engine wire format headers, shared with viduce-ingest from the

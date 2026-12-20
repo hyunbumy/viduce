@@ -11,7 +11,7 @@ pub struct HeaderFlags {
 pub struct FrameHeader {
     payload_len: u32,
     flags: HeaderFlags,
-    timestamp: u64
+    timestamp: u64,
 }
 
 impl FrameHeader {
