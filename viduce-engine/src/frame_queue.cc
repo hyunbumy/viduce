@@ -7,7 +7,7 @@
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "engine/frame.h"
+#include "engine/frame_fragment.h"
 
 namespace viduce::engine {
 
@@ -18,21 +18,21 @@ absl::StatusOr<std::unique_ptr<FrameQueue>> FrameQueue::Create(size_t size) {
   return std::unique_ptr<FrameQueue>(new FrameQueue(size));
 }
 
-absl::Status FrameQueue::Push(std::unique_ptr<Frame> frame) {
+absl::Status FrameQueue::Push(std::unique_ptr<FrameFragment> fragment) {
   std::unique_lock<std::mutex> lock(mutex_);
   if (is_closed_) {
     return absl::CancelledError("Queue is closed");
   }
 
-  if (!frame) {
-    return absl::InvalidArgumentError("Frame cannot be null");
+  if (!fragment) {
+    return absl::InvalidArgumentError("Fragment cannot be null");
   }
 
-  if (frames_.size() >= max_size_) {
+  if (fragments_.size() >= max_size_) {
     return absl::ResourceExhaustedError("Queue is full");
   }
 
-  frames_.push(std::move(frame));
+  fragments_.push(std::move(fragment));
 
   lock.unlock();
   cv_.notify_all();
@@ -40,17 +40,17 @@ absl::Status FrameQueue::Push(std::unique_ptr<Frame> frame) {
   return absl::OkStatus();
 }
 
-absl::StatusOr<std::unique_ptr<Frame>> FrameQueue::Pop() {
+absl::StatusOr<std::unique_ptr<FrameFragment>> FrameQueue::Pop() {
   std::unique_lock<std::mutex> lock(mutex_);
-  cv_.wait(lock, [this] { return frames_.size() > 0 || is_closed_; });
-  if (is_closed_ && frames_.empty()) {
+  cv_.wait(lock, [this] { return !fragments_.empty() || is_closed_; });
+  if (is_closed_ && fragments_.empty()) {
     return nullptr;
   }
 
-  std::unique_ptr<Frame> frame = std::move(frames_.front());
-  frames_.pop();
+  std::unique_ptr<FrameFragment> fragment = std::move(fragments_.front());
+  fragments_.pop();
 
-  return std::move(frame);
+  return std::move(fragment);
 }
 
 absl::Status FrameQueue::Close() {

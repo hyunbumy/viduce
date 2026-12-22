@@ -47,7 +47,7 @@ target_link_libraries(frame_queue_test
     gmock
     gtest_main
 )
-target_link_libraries(frame_queue_test PRIVATE frame frame_queue)
+target_link_libraries(frame_queue_test PRIVATE frame_queue)
 # A Pop that is never woken hangs rather than fails; the timeout turns that
 # into a test failure.
 gtest_discover_tests(frame_queue_test PROPERTIES TIMEOUT 10 LABELS tsan)
