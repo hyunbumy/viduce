@@ -10,21 +10,30 @@
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "boost/asio.hpp"
+#include "engine/frame_fragment.h"
+#include "engine/frame_queue.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "wire/ingest/frame_header.h"
 
 namespace {
 
+using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::IsEmpty;
+using ::viduce::engine::FrameFragment;
+using ::viduce::engine::FrameQueue;
 using ::viduce::engine::SessionIngest;
 
-struct ReceivedFrame {
-  viduce_frame_header header;
-  std::vector<uint8_t> payload;
-};
+// Room for every fragment a test sends, so none are dropped.
+constexpr size_t kQueueSize = 16;
+
+std::unique_ptr<FrameQueue> MakeQueue(size_t size) {
+  absl::StatusOr<std::unique_ptr<FrameQueue>> queue = FrameQueue::Create(size);
+  EXPECT_THAT(queue, IsOk());
+  return *std::move(queue);
+}
 
 // Returns a socket path unique to the running test.
 std::string TestSocketPath() {
@@ -57,21 +66,18 @@ void DisconnectAndWaitForIngest(
   client.close();
 }
 
-// Starts ingest, writes `bytes` to it from a client, then disconnects.
-// Returns the frames the ingest received.
-std::vector<ReceivedFrame> ExerciseIngest(const std::vector<uint8_t>& bytes) {
+// Starts ingest pushing into a queue of `queue_size`, writes `bytes` to it from
+// a client, then disconnects. Returns the fragments ingest pushed, in order.
+std::vector<std::unique_ptr<FrameFragment>> ExerciseIngest(
+    const std::vector<uint8_t>& bytes, size_t queue_size = kQueueSize) {
   std::string socket_path = TestSocketPath();
-  std::vector<ReceivedFrame> frames;
+  std::unique_ptr<FrameQueue> queue = MakeQueue(queue_size);
   {
     absl::StatusOr<std::unique_ptr<SessionIngest>> ingest =
-        SessionIngest::Create(socket_path,
-                              [&frames](const viduce_frame_header& header,
-                                        const std::vector<uint8_t>& payload) {
-                                frames.push_back({header, payload});
-                              });
+        SessionIngest::Create(socket_path, queue.get());
     if (!ingest.ok()) {
       ADD_FAILURE() << "Create failed: " << ingest.status();
-      return frames;
+      return {};
     }
 
     boost::asio::io_context ctx;
@@ -80,53 +86,91 @@ std::vector<ReceivedFrame> ExerciseIngest(const std::vector<uint8_t>& bytes) {
     boost::asio::write(client, boost::asio::buffer(bytes));
     DisconnectAndWaitForIngest(client);
   }
-  return frames;
+
+  // Ingest has stopped, so nothing else pushes. Close the queue so the pops
+  // below return nullptr once it is drained instead of blocking.
+  EXPECT_THAT(queue->Close(), IsOk());
+  std::vector<std::unique_ptr<FrameFragment>> fragments;
+  while (true) {
+    absl::StatusOr<std::unique_ptr<FrameFragment>> fragment = queue->Pop();
+    if (!fragment.ok()) {
+      ADD_FAILURE() << "Pop failed: " << fragment.status();
+      break;
+    }
+    if (*fragment == nullptr) break;
+    fragments.push_back(*std::move(fragment));
+  }
+  return fragments;
 }
 
 TEST(viduce_frame_headerTest, IsPackedTo24Bytes) {
   EXPECT_EQ(sizeof(viduce_frame_header), 24);
 }
 
-TEST(SessionIngestTest, DeliversFrameHeaderAndPayload) {
+TEST(SessionIngestTest, PushesFragmentWithHeaderFieldsAndPayload) {
   std::vector<uint8_t> bytes;
-  AppendFrame(bytes, /*flags=*/1, /*timestamp=*/42, {0xde, 0xad, 0xbe, 0xef});
+  AppendFrame(bytes, VIDUCE_FRAME_FLAG_KEYFRAME, /*timestamp=*/42,
+              {0xde, 0xad, 0xbe, 0xef});
 
-  std::vector<ReceivedFrame> frames = ExerciseIngest(bytes);
+  std::vector<std::unique_ptr<FrameFragment>> fragments = ExerciseIngest(bytes);
 
-  ASSERT_EQ(frames.size(), 1);
-  EXPECT_EQ(frames[0].header.payload_len, 4);
-  EXPECT_EQ(frames[0].header.flags, 1);
-  EXPECT_EQ(frames[0].header.timestamp, 42);
-  EXPECT_THAT(frames[0].payload, ElementsAre(0xde, 0xad, 0xbe, 0xef));
+  ASSERT_EQ(fragments.size(), 1);
+  EXPECT_EQ(fragments[0]->timestamp, 42);
+  EXPECT_TRUE(fragments[0]->is_keyframe);
+  EXPECT_THAT(fragments[0]->data, ElementsAre(0xde, 0xad, 0xbe, 0xef));
 }
 
-TEST(SessionIngestTest, DeliversMultipleFramesInOrder) {
+TEST(SessionIngestTest, PushesNonKeyframeFragment) {
+  std::vector<uint8_t> bytes;
+  AppendFrame(bytes, /*flags=*/0, /*timestamp=*/0, {1});
+
+  std::vector<std::unique_ptr<FrameFragment>> fragments = ExerciseIngest(bytes);
+
+  ASSERT_EQ(fragments.size(), 1);
+  EXPECT_FALSE(fragments[0]->is_keyframe);
+}
+
+TEST(SessionIngestTest, PushesMultipleFragmentsInOrder) {
   std::vector<uint8_t> bytes;
   AppendFrame(bytes, /*flags=*/1, /*timestamp=*/0, {1});
   AppendFrame(bytes, /*flags=*/0, /*timestamp=*/33, {2, 2});
   AppendFrame(bytes, /*flags=*/0, /*timestamp=*/66, {3, 3, 3});
 
-  std::vector<ReceivedFrame> frames = ExerciseIngest(bytes);
+  std::vector<std::unique_ptr<FrameFragment>> fragments = ExerciseIngest(bytes);
 
-  ASSERT_EQ(frames.size(), 3);
-  EXPECT_EQ(frames[0].header.timestamp, 0);
-  EXPECT_THAT(frames[0].payload, ElementsAre(1));
-  EXPECT_EQ(frames[1].header.timestamp, 33);
-  EXPECT_THAT(frames[1].payload, ElementsAre(2, 2));
-  EXPECT_EQ(frames[2].header.timestamp, 66);
-  EXPECT_THAT(frames[2].payload, ElementsAre(3, 3, 3));
+  ASSERT_EQ(fragments.size(), 3);
+  EXPECT_EQ(fragments[0]->timestamp, 0);
+  EXPECT_THAT(fragments[0]->data, ElementsAre(1));
+  EXPECT_EQ(fragments[1]->timestamp, 33);
+  EXPECT_THAT(fragments[1]->data, ElementsAre(2, 2));
+  EXPECT_EQ(fragments[2]->timestamp, 66);
+  EXPECT_THAT(fragments[2]->data, ElementsAre(3, 3, 3));
 }
 
-TEST(SessionIngestTest, DeliversFrameWithEmptyPayload) {
+TEST(SessionIngestTest, PushesFragmentWithEmptyPayload) {
   std::vector<uint8_t> bytes;
   AppendFrame(bytes, /*flags=*/0, /*timestamp=*/7, {});
 
-  std::vector<ReceivedFrame> frames = ExerciseIngest(bytes);
+  std::vector<std::unique_ptr<FrameFragment>> fragments = ExerciseIngest(bytes);
 
-  ASSERT_EQ(frames.size(), 1);
-  EXPECT_EQ(frames[0].header.payload_len, 0);
-  EXPECT_EQ(frames[0].header.timestamp, 7);
-  EXPECT_THAT(frames[0].payload, IsEmpty());
+  ASSERT_EQ(fragments.size(), 1);
+  EXPECT_EQ(fragments[0]->timestamp, 7);
+  EXPECT_THAT(fragments[0]->data, IsEmpty());
+}
+
+TEST(SessionIngestTest, DropsFragmentsWhenQueueIsFullAndKeepsReading) {
+  std::vector<uint8_t> bytes;
+  AppendFrame(bytes, /*flags=*/0, /*timestamp=*/0, {1});
+  AppendFrame(bytes, /*flags=*/0, /*timestamp=*/33, {2});
+  AppendFrame(bytes, /*flags=*/0, /*timestamp=*/66, {3});
+
+  // Nothing pops while ingest runs, so only the first fragment fits. Ingest
+  // must still read to the end of the stream, or ExerciseIngest would hang.
+  std::vector<std::unique_ptr<FrameFragment>> fragments =
+      ExerciseIngest(bytes, /*queue_size=*/1);
+
+  ASSERT_EQ(fragments.size(), 1);
+  EXPECT_EQ(fragments[0]->timestamp, 0);
 }
 
 TEST(SessionIngestTest, DropsFrameWithTruncatedPayload) {
@@ -135,23 +179,23 @@ TEST(SessionIngestTest, DropsFrameWithTruncatedPayload) {
               {1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
   bytes.resize(bytes.size() - 7);  // Send only 3 of the 10 payload bytes.
 
-  std::vector<ReceivedFrame> frames = ExerciseIngest(bytes);
+  std::vector<std::unique_ptr<FrameFragment>> fragments = ExerciseIngest(bytes);
 
-  EXPECT_THAT(frames, IsEmpty());
+  EXPECT_THAT(fragments, IsEmpty());
 }
 
 TEST(SessionIngestTest, DropsTruncatedHeader) {
   std::vector<uint8_t> bytes(sizeof(viduce_frame_header) - 1, 0);
 
-  std::vector<ReceivedFrame> frames = ExerciseIngest(bytes);
+  std::vector<std::unique_ptr<FrameFragment>> fragments = ExerciseIngest(bytes);
 
-  EXPECT_THAT(frames, IsEmpty());
+  EXPECT_THAT(fragments, IsEmpty());
 }
 
 TEST(SessionIngestTest, EndsWhenClientDisconnectsWithoutSending) {
-  std::vector<ReceivedFrame> frames = ExerciseIngest({});
+  std::vector<std::unique_ptr<FrameFragment>> fragments = ExerciseIngest({});
 
-  EXPECT_THAT(frames, IsEmpty());
+  EXPECT_THAT(fragments, IsEmpty());
 }
 
 TEST(SessionIngestTest, RemovesSocketFileWhenDestroyed) {
@@ -163,8 +207,9 @@ TEST(SessionIngestTest, RemovesSocketFileWhenDestroyed) {
 
 TEST(SessionIngestTest, DestructionReturnsWhenNoClientConnected) {
   std::string socket_path = TestSocketPath();
+  std::unique_ptr<FrameQueue> queue = MakeQueue(kQueueSize);
   absl::StatusOr<std::unique_ptr<SessionIngest>> ingest =
-      SessionIngest::Create(socket_path);
+      SessionIngest::Create(socket_path, queue.get());
   ASSERT_TRUE(ingest.ok()) << ingest.status();
 
   ingest->reset();
@@ -174,8 +219,9 @@ TEST(SessionIngestTest, DestructionReturnsWhenNoClientConnected) {
 
 TEST(SessionIngestTest, DestructionReturnsWhenClientIsConnectedButIdle) {
   std::string socket_path = TestSocketPath();
+  std::unique_ptr<FrameQueue> queue = MakeQueue(kQueueSize);
   absl::StatusOr<std::unique_ptr<SessionIngest>> ingest =
-      SessionIngest::Create(socket_path);
+      SessionIngest::Create(socket_path, queue.get());
   ASSERT_TRUE(ingest.ok()) << ingest.status();
   boost::asio::io_context ctx;
   boost::asio::local::stream_protocol::socket client(ctx);
@@ -187,19 +233,26 @@ TEST(SessionIngestTest, DestructionReturnsWhenClientIsConnectedButIdle) {
 }
 
 TEST(SessionIngestTest, CreateRejectsEmptySocketPath) {
-  EXPECT_THAT(SessionIngest::Create(""),
+  std::unique_ptr<FrameQueue> queue = MakeQueue(kQueueSize);
+
+  EXPECT_THAT(SessionIngest::Create("", queue.get()),
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(SessionIngestTest, CreateRejectsTooLongSocketPath) {
-  EXPECT_THAT(
-      SessionIngest::Create(::testing::TempDir() + std::string(200, 'a')),
-      StatusIs(absl::StatusCode::kInvalidArgument));
+  std::unique_ptr<FrameQueue> queue = MakeQueue(kQueueSize);
+
+  EXPECT_THAT(SessionIngest::Create(
+                  ::testing::TempDir() + std::string(200, 'a'), queue.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(SessionIngestTest, CreateFailsWhenDirectoryDoesNotExist) {
+  std::unique_ptr<FrameQueue> queue = MakeQueue(kQueueSize);
+
   EXPECT_THAT(
-      SessionIngest::Create(::testing::TempDir() + "missing_dir/ingest.sock"),
+      SessionIngest::Create(::testing::TempDir() + "missing_dir/ingest.sock",
+                            queue.get()),
       StatusIs(absl::StatusCode::kNotFound));
 }
 

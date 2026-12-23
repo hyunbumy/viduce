@@ -11,19 +11,21 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "boost/asio.hpp"
+#include "engine/frame_fragment.h"
+#include "engine/frame_queue.h"
 #include "spdlog/spdlog.h"
 
 namespace viduce::engine {
 
 SessionIngest::SessionIngest(std::string_view socket_path,
-                             FrameCallback on_frame)
-    : socket_path_(std::string(socket_path)), on_frame_(std::move(on_frame)) {}
+                             FrameQueue* frame_queue)
+    : socket_path_(std::string(socket_path)), frame_queue_(frame_queue) {}
 
 absl::StatusOr<std::unique_ptr<SessionIngest>> SessionIngest::Create(
-    std::string_view socket_path, FrameCallback on_frame) {
+    std::string_view socket_path, FrameQueue* frame_queue) {
   // The constructor is private, so std::make_unique cannot be used.
   std::unique_ptr<SessionIngest> ingest(
-      new SessionIngest(socket_path, std::move(on_frame)));
+      new SessionIngest(socket_path, frame_queue));
   if (absl::Status status = ingest->Listen(); !status.ok()) {
     return status;
   }
@@ -108,23 +110,31 @@ void SessionIngest::DoReadHeader() {
           Finish(ec);
           return;
         }
-        payload_.resize(header_.payload_len);
         DoReadPayload();
       });
 }
 
 void SessionIngest::DoReadPayload() {
+  auto fragment = std::make_unique<FrameFragment>();
+  fragment->data.resize(header_.payload_len);
+  fragment->timestamp = header_.timestamp;
+  fragment->is_keyframe = (header_.flags & VIDUCE_FRAME_FLAG_KEYFRAME);
+  auto buf = boost::asio::buffer(fragment->data);
+
   boost::asio::async_read(
-      socket_, boost::asio::buffer(payload_),
-      [this](boost::system::error_code ec, size_t bytes_read) {
+      socket_, buf,
+      [this, fragment = std::move(fragment)](boost::system::error_code ec,
+                                             size_t bytes_read) mutable {
         if (ec) {
           Finish(ec);
           return;
         }
         spdlog::info("Received payload of size {}, bytes read {}",
-                     payload_.size(), bytes_read);
-        if (on_frame_) {
-          on_frame_(header_, payload_);
+                     fragment->data.size(), bytes_read);
+        absl::Status status = frame_queue_->Push(std::move(fragment));
+        if (!status.ok()) {
+          spdlog::error("Failed to push frame fragment to queue: {}",
+                        status.message());
         }
         DoReadHeader();
       });
