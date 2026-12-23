@@ -20,8 +20,13 @@ absl::StatusOr<std::unique_ptr<FrameQueue>> FrameQueue::Create(size_t size) {
 
 absl::Status FrameQueue::Push(std::unique_ptr<FrameFragment> fragment) {
   std::unique_lock<std::mutex> lock(mutex_);
-  if (is_closed_) {
-    return absl::CancelledError("Queue is closed");
+  switch (state_) {
+    case State::kOpen:
+      break;
+    case State::kDone:
+      return absl::CancelledError("Queue is done");
+    case State::kClosed:
+      return absl::CancelledError("Queue is closed");
   }
 
   if (!fragment) {
@@ -42,8 +47,14 @@ absl::Status FrameQueue::Push(std::unique_ptr<FrameFragment> fragment) {
 
 absl::StatusOr<std::unique_ptr<FrameFragment>> FrameQueue::Pop() {
   std::unique_lock<std::mutex> lock(mutex_);
-  cv_.wait(lock, [this] { return !fragments_.empty() || is_closed_; });
-  if (is_closed_ && fragments_.empty()) {
+  cv_.wait(lock,
+           [this] { return !fragments_.empty() || state_ != State::kOpen; });
+
+  if (state_ == State::kClosed) {
+    return absl::CancelledError("Queue is closed");
+  }
+
+  if (state_ == State::kDone && fragments_.empty()) {
     return nullptr;
   }
 
@@ -53,15 +64,25 @@ absl::StatusOr<std::unique_ptr<FrameFragment>> FrameQueue::Pop() {
   return std::move(fragment);
 }
 
-absl::Status FrameQueue::Close() {
-  std::unique_lock<std::mutex> lock(mutex_);
-
-  is_closed_ = true;
-
-  lock.unlock();
-  cv_.notify_all();
-
+absl::Status FrameQueue::MarkDone() {
+  AdvanceTo(State::kDone);
   return absl::OkStatus();
+}
+
+absl::Status FrameQueue::Close() {
+  AdvanceTo(State::kClosed);
+  return absl::OkStatus();
+}
+
+void FrameQueue::AdvanceTo(State next) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (next <= state_) {
+      return;
+    }
+    state_ = next;
+  }
+  cv_.notify_all();
 }
 
 }  // namespace viduce::engine

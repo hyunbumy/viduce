@@ -13,6 +13,7 @@
 #include "boost/uuid/uuid_io.hpp"
 #include "engine/v1/engine_service.pb.h"
 #include "grpcpp/grpcpp.h"
+#include "spdlog/spdlog.h"
 
 namespace viduce::engine {
 
@@ -53,6 +54,9 @@ grpc::Status EngineServiceImpl::CreateSession(
   }
   engine_session_ = *std::move(session);
   response->set_socket_path(socket_path);
+  spdlog::info(
+      "Created new engine session with request {{ {} }} and response {{ {} }}",
+      request->DebugString(), response->DebugString());
   return grpc::Status::OK;
 }
 
